@@ -214,7 +214,13 @@ function routerInternal<TContext>(state: DispatcherState<any, any> & { scope: st
         typeline<any, any, TContext, HttpMetadata>({ onError: state.onError })
           .pipe(currentLine)
           .pipe({
-            metadata: { route: { method: match.method, path } },
+            metadata: {
+              route: {
+                method: match.method,
+                path,
+                ...(match.contentTypes === undefined ? {} : { contentTypes: [...match.contentTypes] }),
+              },
+            },
           }),
       );
       state.resolver.on({ ...match, path }, line);

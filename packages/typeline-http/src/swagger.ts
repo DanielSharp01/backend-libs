@@ -2,6 +2,7 @@ import { STATUS_CODES } from "node:http";
 
 import type {
   Document,
+  MediaTypeObject,
   OperationObject,
   ParameterObject,
   PathItemObject,
@@ -19,7 +20,7 @@ import {
 } from "@danielsharp/zod";
 import type { ZodType } from "zod";
 
-import { JSON_CONTENT_TYPE, MULTIPART_CONTENT_TYPE, URL_ENCODED_CONTENT_TYPE } from "./content-type";
+import { JSON_CONTENT_TYPE, MULTIPART_CONTENT_TYPE, normalizeContentType, URL_ENCODED_CONTENT_TYPE } from "./content-type";
 import type { HttpErrorMapping } from "./documented-error";
 import {
   mergeHttpMetadata,
@@ -28,6 +29,7 @@ import {
   type SecurityScheme,
   toMergedHttpMetadata,
 } from "./metadata";
+import { normalizeHttpRoutePath } from "./resolver";
 import type { RootRouter } from "./router";
 
 export type OpenApiDocument = Omit<Document, "openapi"> & {
@@ -46,9 +48,11 @@ export interface SwaggerBuildResult {
 
 type SwaggerWarningCode =
   | "duplicate-operation"
+  | "conflicting-operation-id"
+  | "duplicate-operation-id"
   | "unregistered-http-error"
   | "orphan-path-parameter"
-  | "raw-file-body-unsupported"
+  | "raw-file-body-content-type-missing"
   | "reference-direction-conflict"
   | "request-body-semantics-undefined"
   | "response-body-not-allowed"
@@ -78,11 +82,16 @@ type SwaggerSchemaSource = SwaggerParameterSource | "body" | "component" | "resp
 
 export type SwaggerWarning =
   | (SwaggerWarningBase<"duplicate-operation"> & { readonly occurrences: number })
+  | (SwaggerWarningBase<"conflicting-operation-id"> & { readonly operationIds: readonly string[] })
+  | (SwaggerWarningBase<"duplicate-operation-id"> & {
+      readonly operationId: string;
+      readonly otherOperation: SwaggerOperationIdentity;
+    })
   | (SwaggerWarningBase<"unregistered-http-error"> & { readonly key: string })
   | (SwaggerWarningBase<"orphan-path-parameter"> & { readonly parameter: string })
   | (SwaggerWarningBase<"reference-direction-conflict"> & { readonly referenceName: string })
   | SwaggerWarningBase<"request-body-semantics-undefined">
-  | SwaggerWarningBase<"raw-file-body-unsupported">
+  | SwaggerWarningBase<"raw-file-body-content-type-missing">
   | (SwaggerWarningBase<"response-body-not-allowed"> & { readonly status: number | "default" })
   | (SwaggerWarningBase<"schema-approximated"> & {
       readonly source: SwaggerSchemaSource;
@@ -111,7 +120,6 @@ export type SwaggerWarning =
 
 type JsonSchema = Record<string, unknown>;
 type SchemaProjection = ZodJsonSchemasOptions["schemas"][string];
-type MergedBodyMetadata = NonNullable<MergedHttpMetadata["body"]>;
 
 type ResolvedRouteMetadata = MergedHttpMetadata & {
   route: HttpRouteMetadata;
@@ -132,10 +140,8 @@ interface OperationCandidate {
   readonly metadata: ResolvedRouteMetadata;
   readonly identity: SwaggerOperationIdentity;
   readonly pathParameters: readonly PathParameter[];
-  readonly bodyVariants: MergedBodyMetadata[];
-  hasRawFileBody: boolean;
-  readonly unsupportedRequestContentTypes: string[];
-  variantCount: number;
+  readonly variants: ResolvedRouteMetadata[];
+  operationId: string | undefined;
 }
 
 interface StagedSchema {
@@ -151,12 +157,12 @@ interface StagedResponse {
 
 interface StagedBody {
   readonly contentType: string;
-  readonly key: string;
+  readonly schemaKey?: string;
 }
 
 interface StagedOperation extends OperationCandidate {
   readonly parameterKeys: Partial<Record<SwaggerParameterSource, string>>;
-  readonly bodyKeys: readonly StagedBody[];
+  readonly bodies: readonly StagedBody[];
   readonly responses: readonly StagedResponse[];
 }
 
@@ -205,8 +211,26 @@ export function swagger(router: RootRouter<any, any, any>, options: SwaggerOptio
       });
     }
 
-    if (!candidate.hasRawFileBody) {
-      for (const contentType of candidate.unsupportedRequestContentTypes) {
+    const bodies: StagedBody[] = [];
+    for (const variant of candidate.variants) {
+      if (variant.file !== undefined) {
+        const { contentTypes } = variant.route;
+        if (!contentTypes?.length) {
+          warningCollector.add({
+            code: "raw-file-body-content-type-missing",
+            operation: identity,
+            message: "Declare contentTypes on the route to document its raw file request body.",
+          });
+          continue;
+        }
+        for (const type of contentTypes) {
+          const contentType = normalizeContentType(type);
+          if (!bodies.some((body) => body.contentType === contentType)) bodies.push({ contentType });
+        }
+        continue;
+      }
+
+      for (const contentType of variant.unsupportedRequestContentTypes) {
         warningCollector.add({
           code: "unsupported-content-type",
           operation: identity,
@@ -215,22 +239,13 @@ export function swagger(router: RootRouter<any, any, any>, options: SwaggerOptio
           message: `Request content type ${JSON.stringify(contentType)} is not supported by this OpenAPI projection.`,
         });
       }
-    }
 
-    if (candidate.hasRawFileBody) {
-      warningCollector.add({
-        code: "raw-file-body-unsupported",
-        operation: identity,
-        message: "Raw file request bodies cannot be projected because their media type is not present in metadata.",
-      });
+      const body = variant.body;
+      if (body === undefined || !supportedRequestContentTypes.has(body.contentType)) continue;
+      if (bodies.some(({ contentType }) => contentType === body.contentType)) continue;
+      bodies.push({ contentType: body.contentType, schemaKey: stage(identity, "body", body.schema, { io: "input" }) });
     }
-
-    const bodyKeys = candidate.bodyVariants.flatMap((body): StagedBody[] =>
-      supportedRequestContentTypes.has(body.contentType)
-        ? [{ contentType: body.contentType, key: stage(identity, "body", body.schema, { io: "input" }) }]
-        : [],
-    );
-    if (bodyKeys.length > 0 && uncertainBodyMethods.has(identity.method)) {
+    if (bodies.length > 0 && uncertainBodyMethods.has(identity.method)) {
       warningCollector.add({
         code: "request-body-semantics-undefined",
         operation: identity,
@@ -242,7 +257,7 @@ export function swagger(router: RootRouter<any, any, any>, options: SwaggerOptio
     return {
       ...candidate,
       parameterKeys,
-      bodyKeys,
+      bodies,
       responses,
     };
   });
@@ -288,12 +303,16 @@ function collectOperationCandidates(
   addWarning: (warning: SwaggerWarning) => void,
 ): OperationCandidate[] {
   const collected: OperationCandidate[] = [];
-  const byKey = new Map<string, { candidate: OperationCandidate; duplicates: number }>();
+  const byKey = new Map<string, {
+    candidate: OperationCandidate;
+    contentTypes: Set<string> | undefined;
+    duplicates: number;
+  }>();
 
   for (const metadata of resolveRouteMetadataPaths(metadataPaths)) {
     if (metadata.openApi !== true) continue;
     const routePath = convertRoutePath(metadata.route.path);
-    const method = metadata.route.method.toLowerCase();
+    const method = metadata.route.method.trim().toLowerCase();
     const identity = { method, path: routePath.openApiPath };
     if (!supportedMethods.has(method)) {
       addWarning({
@@ -302,6 +321,29 @@ function collectOperationCandidates(
         message: `HTTP method ${JSON.stringify(metadata.route.method)} cannot be projected as an OpenAPI operation.`,
       });
       continue;
+    }
+
+    const key = `${method}\0${routePath.openApiPath}`;
+    const contentTypes = metadata.route.contentTypes?.map(normalizeContentType);
+    const existing = byKey.get(key);
+    if (existing === undefined) {
+      const candidate: OperationCandidate = {
+        metadata,
+        identity,
+        pathParameters: routePath.parameters,
+        variants: [metadata],
+        operationId: undefined,
+      };
+      byKey.set(key, { candidate, contentTypes: contentTypes && new Set(contentTypes), duplicates: 0 });
+      collected.push(candidate);
+    } else {
+      const claimedTypes = existing.contentTypes;
+      if (claimedTypes === undefined || contentTypes === undefined || contentTypes.some((type) => claimedTypes.has(type))) {
+        existing.duplicates++;
+        continue;
+      }
+      for (const type of contentTypes) claimedTypes.add(type);
+      existing.candidate.variants.push(metadata);
     }
 
     for (const { errorMapping } of metadata.responses ?? []) {
@@ -313,39 +355,6 @@ function collectOperationCandidates(
         message: `HTTP error ${JSON.stringify(errorMapping.key)} is not registered on the router's error handler.`,
       });
     }
-
-    const key = `${method}\0${routePath.openApiPath}`;
-    const existing = byKey.get(key);
-    if (existing !== undefined) {
-      existing.candidate.variantCount++;
-      existing.candidate.hasRawFileBody ||= metadata.file !== undefined;
-      for (const contentType of metadata.unsupportedRequestContentTypes) {
-        if (!existing.candidate.unsupportedRequestContentTypes.includes(contentType)) {
-          existing.candidate.unsupportedRequestContentTypes.push(contentType);
-        }
-      }
-      const body = metadata.body;
-      if (
-        body !== undefined &&
-        !existing.candidate.bodyVariants.some(({ contentType }) => contentType === body.contentType)
-      ) {
-        existing.candidate.bodyVariants.push(body);
-        continue;
-      }
-      existing.duplicates++;
-      continue;
-    }
-    const candidate: OperationCandidate = {
-      metadata,
-      identity,
-      pathParameters: routePath.parameters,
-      bodyVariants: metadata.body === undefined ? [] : [metadata.body],
-      hasRawFileBody: metadata.file !== undefined,
-      unsupportedRequestContentTypes: [...metadata.unsupportedRequestContentTypes],
-      variantCount: 1,
-    };
-    byKey.set(key, { candidate, duplicates: 0 });
-    collected.push(candidate);
   }
 
   for (const { candidate, duplicates } of byKey.values()) {
@@ -357,7 +366,54 @@ function collectOperationCandidates(
       message: `${duplicates} later route ${duplicates === 1 ? "operation was" : "operations were"} discarded.`,
     });
   }
+  assignOperationIds(collected, addWarning);
   return collected;
+}
+
+function assignOperationIds(
+  candidates: readonly OperationCandidate[],
+  addWarning: (warning: SwaggerWarning) => void,
+): void {
+  const operationById = new Map<string, OperationCandidate>();
+  for (const candidate of candidates) {
+    let operationId: string | undefined;
+    let conflictingIds: Set<string> | undefined;
+    for (const variant of candidate.variants) {
+      const id = variant.operationId;
+      if (id === undefined) continue;
+      if (operationId === undefined) {
+        operationId = id;
+      } else if (operationId !== id) {
+        (conflictingIds ??= new Set([operationId])).add(id);
+      }
+    }
+    if (conflictingIds !== undefined) {
+      const operationIds = [...conflictingIds];
+      addWarning({
+        code: "conflicting-operation-id",
+        operation: candidate.identity,
+        operationIds,
+        message: `Media-type variants declare different operation IDs: ${operationIds.map((id) => JSON.stringify(id)).join(", ")}.`,
+      });
+      continue;
+    }
+    if (operationId === undefined) continue;
+
+    const other = operationById.get(operationId);
+    if (other !== undefined) {
+      other.operationId = undefined;
+      addWarning({
+        code: "duplicate-operation-id",
+        operation: candidate.identity,
+        otherOperation: other.identity,
+        operationId,
+        message: `Operation ID ${JSON.stringify(operationId)} is also declared by ${other.identity.method.toUpperCase()} ${other.identity.path}.`,
+      });
+      continue;
+    }
+    operationById.set(operationId, candidate);
+    candidate.operationId = operationId;
+  }
 }
 
 function stageResponses(
@@ -374,51 +430,54 @@ function stageResponses(
     number | "default",
     { schemas: StagedSchema[]; identities: Set<ZodType>; descriptions: Set<string> }
   >();
-  const { identity, metadata } = candidate;
+  const { identity } = candidate;
 
-  for (const rawResponse of metadata.responses ?? []) {
-    const status = (rawResponse as { status: unknown }).status;
-    if (!isSupportedResponseStatus(status)) {
-      addWarning({
-        code: "unsupported-response-status",
-        operation: identity,
-        status,
-        message: `Response status ${String(status)} is not a supported final HTTP response status.`,
-      });
-      continue;
-    }
+  for (const { responses } of candidate.variants) {
+    if (responses === undefined) continue;
+    for (const rawResponse of responses) {
+      const { status } = rawResponse;
+      if (!isSupportedResponseStatus(status)) {
+        addWarning({
+          code: "unsupported-response-status",
+          operation: identity,
+          status,
+          message: `Response status ${String(status)} is not a supported final HTTP response status.`,
+        });
+        continue;
+      }
 
-    let group = grouped.get(status);
-    if (!group) {
-      group = { schemas: [], identities: new Set(), descriptions: new Set() };
-      grouped.set(status, group);
+      let group = grouped.get(status);
+      if (!group) {
+        group = { schemas: [], identities: new Set(), descriptions: new Set() };
+        grouped.set(status, group);
+      }
+      if (rawResponse.description !== undefined) group.descriptions.add(rawResponse.description);
+      const content = rawResponse.content;
+      if (content === undefined) continue;
+      if (content.contentType !== "application/json") {
+        addWarning({
+          code: "unsupported-content-type",
+          operation: identity,
+          source: "response",
+          contentType: content.contentType,
+          message: `Response content type ${JSON.stringify(content.contentType)} is not supported by this OpenAPI projection.`,
+        });
+        continue;
+      }
+      if (identity.method === "head" || (typeof status === "number" && bodylessStatuses.has(status))) {
+        addWarning({
+          code: "response-body-not-allowed",
+          operation: identity,
+          status,
+          message: `Response ${String(status)} cannot include content for this operation.`,
+        });
+        continue;
+      }
+      if (group.identities.has(content.schema)) continue;
+      group.identities.add(content.schema);
+      const key = stage(identity, "response", [content.schema], { io: "output" });
+      group.schemas.push(rawResponse.errorMapping ? { key, errorKey: rawResponse.errorMapping.key } : { key });
     }
-    if (rawResponse.description !== undefined) group.descriptions.add(rawResponse.description);
-    const content = rawResponse.content;
-    if (content === undefined) continue;
-    if (content.contentType !== "application/json") {
-      addWarning({
-        code: "unsupported-content-type",
-        operation: identity,
-        source: "response",
-        contentType: content.contentType,
-        message: `Response content type ${JSON.stringify(content.contentType)} is not supported by this OpenAPI projection.`,
-      });
-      continue;
-    }
-    if (identity.method === "head" || (typeof status === "number" && bodylessStatuses.has(status))) {
-      addWarning({
-        code: "response-body-not-allowed",
-        operation: identity,
-        status,
-        message: `Response ${String(status)} cannot include content for this operation.`,
-      });
-      continue;
-    }
-    if (group.identities.has(content.schema)) continue;
-    group.identities.add(content.schema);
-    const key = stage(identity, "response", [content.schema], { io: "output" });
-    group.schemas.push(rawResponse.errorMapping ? { key, errorKey: rawResponse.errorMapping.key } : { key });
   }
 
   return [...grouped.entries()].map(([status, { schemas, descriptions }]) => ({ status, schemas, descriptions }));
@@ -509,26 +568,26 @@ function projectOperation(
   addWarning: (warning: SwaggerWarning) => void,
 ): OperationObject {
   const parameters = projectParameters(operation, converted, addWarning);
-  const bodySchemas = operation.bodyKeys.flatMap(({ contentType, key }) => {
-    const schema = converted.schemas[key];
-    return schema === undefined ? [] : [{ contentType, key, schema }];
+  const bodyContent = operation.bodies.flatMap(({ contentType, schemaKey }): [string, MediaTypeObject][] => {
+    if (schemaKey === undefined) return [[contentType, {}]];
+    const schema = converted.schemas[schemaKey];
+    return schema === undefined ? [] : [[contentType, { schema: schema as SchemaObject }]];
   });
   const requestBody =
-    bodySchemas.length === 0
+    bodyContent.length === 0
       ? undefined
       : {
           required:
-            operation.bodyKeys.length === operation.variantCount &&
-            operation.bodyKeys.every(({ key }) => requiredSchemas.has(key)),
-          content: Object.fromEntries(
-            bodySchemas.map(({ contentType, schema }) => [contentType, { schema: schema as SchemaObject }]),
-          ),
+            operation.bodies.length === operation.variants.length &&
+            operation.bodies.every(({ schemaKey }) => schemaKey !== undefined && requiredSchemas.has(schemaKey)),
+          content: Object.fromEntries(bodyContent),
         };
   const security = projectSecurityRequirements(operation.metadata);
 
   return {
     ...(operation.metadata.title === undefined ? {} : { summary: operation.metadata.title }),
     ...(operation.metadata.description === undefined ? {} : { description: operation.metadata.description }),
+    ...(operation.operationId === undefined ? {} : { operationId: operation.operationId }),
     ...(operation.metadata.tags === undefined ? {} : { tags: [...operation.metadata.tags] }),
     ...(security === undefined ? {} : { security }),
     ...(parameters.length === 0 ? {} : { parameters }),
@@ -747,7 +806,7 @@ function schemaProperties(schema: JsonSchema): Record<string, JsonSchema> {
 
 function convertRoutePath(path: string): RoutePath {
   const parameters: PathParameter[] = [];
-  const converted = path
+  const converted = normalizeHttpRoutePath(path)
     .split("/")
     .map((segment) => {
       if (segment.startsWith(":")) {

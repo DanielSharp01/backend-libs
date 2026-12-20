@@ -6,6 +6,7 @@ import type { HttpErrorMapping } from "./documented-error";
 export interface HttpRouteMetadata {
   method: string;
   path: string;
+  contentTypes?: readonly string[];
 }
 
 export interface HttpBodyMetadata {
@@ -52,6 +53,7 @@ export interface HttpMetadata {
   optionalSecurity?: boolean;
   title?: string;
   description?: string;
+  operationId?: string;
   tags?: readonly string[];
   body?: HttpBodyMetadata;
   file?: ZodFile;
@@ -74,6 +76,7 @@ export interface MergedHttpMetadata {
   optionalSecurity?: boolean;
   title?: string;
   description?: string;
+  operationId?: string;
   tags?: readonly string[];
   body?: MergedHttpBodyMetadata;
   file?: readonly [ZodFile, ...ZodFile[]];
@@ -110,6 +113,7 @@ export function toMergedHttpMetadata(metadata: HttpMetadata): MergedHttpMetadata
     ...(metadata.optionalSecurity === undefined ? {} : { optionalSecurity: metadata.optionalSecurity }),
     ...(metadata.title === undefined ? {} : { title: metadata.title }),
     ...(metadata.description === undefined ? {} : { description: metadata.description }),
+    ...(metadata.operationId === undefined ? {} : { operationId: metadata.operationId }),
     ...(metadata.tags === undefined ? {} : { tags: metadata.tags }),
     ...(body === undefined ? {} : { body }),
     ...(file === undefined ? {} : { file }),
@@ -128,6 +132,7 @@ export function mergeHttpMetadata(parent: MergedHttpMetadata, child: MergedHttpM
   const optionalSecurity = mergeOptionalSecurityMetadata(parent.optionalSecurity, child.optionalSecurity);
   const title = child.title ?? parent.title;
   const description = child.description ?? parent.description;
+  const operationId = child.operationId ?? parent.operationId;
   const tags = unique([...(parent.tags ?? []), ...(child.tags ?? [])]);
   const hasTags = parent.tags !== undefined || child.tags !== undefined;
   const body = mergeBodyMetadata(parent.body, child.body);
@@ -146,6 +151,7 @@ export function mergeHttpMetadata(parent: MergedHttpMetadata, child: MergedHttpM
     ...(openApi === undefined ? {} : { openApi }),
     ...(title === undefined ? {} : { title }),
     ...(description === undefined ? {} : { description }),
+    ...(operationId === undefined ? {} : { operationId }),
     ...(hasTags ? { tags } : {}),
     ...(body === undefined ? {} : { body }),
     ...(file === undefined ? {} : { file }),

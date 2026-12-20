@@ -9,7 +9,7 @@ import { httpError, swaggerErrors } from "../src/documented-error";
 import { NotFound } from "../src/http-error";
 import type { HttpMetadata } from "../src/metadata";
 import { setRequestDefaults } from "../src/request";
-import { jsonResSend, jsonResponseMeta, responseMeta } from "../src/respond";
+import { jsonResSend, jsonResponseMeta, resRedirect, responseMeta } from "../src/respond";
 import { defaultErrorHandler, router } from "../src/router";
 import { swagger } from "../src/swagger";
 import { throwIfNotFound } from "../src/throw-if-not-found";
@@ -284,20 +284,32 @@ describe("Swagger", () => {
     const form = z.object({ name: z.string(), count: z.number().optional() }).default({ name: "anonymous" });
     const multipart = z.object({ name: z.string(), avatar: z.file(), attachments: z.file().array().optional() });
 
-    app.post({ path: "/items", contentTypes: ["application/json"] }, (line) =>
-      line.pipe(validateBody(json)).pipe({ metadata: { openApi: true } }),
+    app.post({ path: "/items/", contentTypes: ["application/json"] }, (line) =>
+      line
+        .pipe(validateBody(json))
+        .pipe({ metadata: { openApi: true, operationId: "createItem" } })
+        .pipe(({ body }) => ({ id: body.name }))
+        .pipe(jsonResSend(z.object({ id: z.string() }), 201)),
     );
     app.post({ path: "/items", contentTypes: ["application/x-www-form-urlencoded"] }, (line) =>
-      line.pipe(validateUrlEncoded(form)).pipe({ metadata: { openApi: true } }),
+      line
+        .pipe(validateUrlEncoded(form))
+        .pipe({ metadata: { openApi: true, operationId: "createItem" } })
+        .pipe(() => "/items")
+        .pipe(resRedirect(303)),
     );
     app.post({ path: "/items", contentTypes: ["multipart/form-data"] }, (line) =>
       line.pipe(validateMultipart(multipart)).pipe({ metadata: { openApi: true } }),
     );
 
     const result = swagger(app, { info });
-    const requestBody = result.document.paths?.["/items"]?.post?.requestBody;
+    const operation = result.document.paths?.["/items"]?.post;
 
-    expect(requestBody).toEqual({
+    expect(operation?.operationId).toBe("createItem");
+    expect(operation?.responses?.["201"]).toHaveProperty("content.application/json.schema.properties.id.type", "string");
+    expect(operation?.responses?.["303"]).toEqual({ description: "See Other" });
+    expect(operation?.responses?.["400"]).toHaveProperty("content.application/json.schema.properties.key.const", "invalid-request");
+    expect(operation?.requestBody).toEqual({
       required: false,
       content: {
         "application/json": {
@@ -333,28 +345,190 @@ describe("Swagger", () => {
     });
     expect(result.warnings).toEqual([]);
     await expectOpenApiDocument(result.document);
+
+    app.compile();
+    const server = await app.mount({ port: 0, hostname: "127.0.0.1" });
+    try {
+      const address = server.address();
+      if (typeof address !== "object" || address === null) throw new Error("Expected a TCP server address");
+      const url = `http://127.0.0.1:${address.port}/items`;
+      const jsonResponse = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "item-1", source: "json" }),
+      });
+      expect(jsonResponse.status).toBe(201);
+      expect(await jsonResponse.json()).toEqual({ id: "item-1" });
+
+      const formResponse = await fetch(url, {
+        method: "POST",
+        body: new URLSearchParams({ name: "item-2" }),
+        redirect: "manual",
+      });
+      expect(formResponse.status).toBe(303);
+      expect(formResponse.headers.get("location")).toBe("/items");
+      expect(await formResponse.text()).toBe("");
+    } finally {
+      await server[Symbol.asyncDispose]();
+    }
   });
 
-  it("warns once and omits raw file request body metadata", async () => {
+  it("takes an explicit ID and responses from a later media variant without a body schema", () => {
     const app = router();
-    app.put({ path: "/avatar", contentTypes: ["image/png"] }, (line) =>
-      line
-        .pipe(validateFile(z.file().mime("image/png")))
-        .pipe({ metadata: { body: { contentType: "image/png", schema: z.file() }, openApi: true } }),
+    app.post({ path: "/items", contentTypes: ["application/json"] }, (line) =>
+      line.pipe({ metadata: { openApi: true } }).pipe(responseMeta(200)),
+    );
+    app.post({ path: "/items", contentTypes: ["application/x-www-form-urlencoded"] }, (line) =>
+      line.pipe({ metadata: { openApi: true, operationId: "createItem" } }).pipe(responseMeta(202)),
+    );
+    app.post({ path: "/items", contentTypes: ["text/plain"] }, (line) =>
+      line.pipe({ metadata: { openApi: false, operationId: "hidden" } }).pipe(responseMeta(204)),
+    );
+    app.get("/hidden", (line) => line.pipe({ metadata: { openApi: false, operationId: "createItem" } }));
+    app.get("/no-id", (line) => line.pipe({ metadata: { openApi: true } }));
+
+    const { document, warnings } = swagger(app, { info });
+    expect(warnings).toEqual([]);
+    const operation = document.paths?.["/items"]?.post;
+    expect(operation?.operationId).toBe("createItem");
+    expect(operation?.responses).toEqual({ "200": { description: "OK" }, "202": { description: "Accepted" } });
+    expect(document.paths?.["/no-id"]?.get).not.toHaveProperty("operationId");
+  });
+
+  it("reports disagreeing IDs on variants of one operation without discarding responses", () => {
+    const app = router();
+    app.post({ path: "/items", contentTypes: ["application/json"] }, (line) =>
+      line.pipe({ metadata: { openApi: true, operationId: "createItem" } }).pipe(responseMeta(201)),
+    );
+    app.post({ path: "/items", contentTypes: ["application/x-www-form-urlencoded"] }, (line) =>
+      line.pipe({ metadata: { openApi: true, operationId: "submitItem" } }).pipe(responseMeta(303)),
     );
 
-    const result = swagger(app, { info });
-    const operation = result.document.paths?.["/avatar"]?.put;
+    const { document, warnings } = swagger(app, { info });
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        code: "conflicting-operation-id",
+        operation: { method: "post", path: "/items" },
+        operationIds: ["createItem", "submitItem"],
+      }),
+    ]);
+    const operation = document.paths?.["/items"]?.post;
+    expect(operation).not.toHaveProperty("operationId");
+    expect(operation?.responses).toEqual({ "201": { description: "Created" }, "303": { description: "See Other" } });
+  });
 
-    expect(operation?.requestBody).toBeUndefined();
-    expect(result.warnings).toEqual([
+  it("reports duplicate IDs across emitted operations and omits the duplicate ID", () => {
+    const app = router();
+    app.scope("/teams").get("/:id/", (line) =>
+      line.pipe({ metadata: { openApi: true, operationId: "getItem" } }),
+    );
+    app.scope("/api").post("/items/:itemId", (line) =>
+      line.pipe({ metadata: { openApi: true, operationId: "getItem" } }),
+    );
+    app.get("/other", (line) => line.pipe({ metadata: { openApi: true, operationId: "GetItem" } }));
+
+    const { document, warnings } = swagger(app, { info });
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        code: "duplicate-operation-id",
+        operationId: "getItem",
+        operation: { method: "post", path: "/api/items/{itemId}" },
+        otherOperation: { method: "get", path: "/teams/{id}" },
+      }),
+    ]);
+    expect(document.paths?.["/teams/{id}"]?.get).not.toHaveProperty("operationId");
+    expect(document.paths?.["/api/items/{itemId}"]?.post).not.toHaveProperty("operationId");
+    expect(document.paths?.["/other"]?.get?.operationId).toBe("GetItem");
+  });
+
+  it("does not merge IDs or responses for overlapping media on colliding projected paths", () => {
+    const app = router();
+    app.post({ path: "/files/:id", contentTypes: ["application/json"] }, (line) =>
+      line.pipe({ metadata: { openApi: true, operationId: "createFile" } }).pipe(responseMeta(201)),
+    );
+    app.post({ path: "/files/*id", contentTypes: ["Application/JSON; charset=utf-8"] }, (line) =>
+      line.pipe({ metadata: { openApi: true, operationId: "otherFile" } }).pipe(responseMeta(202)),
+    );
+
+    const { document, warnings } = swagger(app, { info });
+    expect(warnings).toEqual([
+      expect.objectContaining({ code: "duplicate-operation", operation: { method: "post", path: "/files/{id}" } }),
+    ]);
+    const operation = document.paths?.["/files/{id}"]?.post;
+    expect(operation?.operationId).toBe("createFile");
+    expect(operation?.responses).toEqual({ "201": { description: "Created" } });
+  });
+
+  it("documents declared raw file media types alongside JSON without inventing a schema", async () => {
+    const app = router();
+    const response = z.object({ type: z.string(), size: z.number() });
+
+    app.put({ path: "/avatar", contentTypes: ["Image/PNG; charset=binary", "image/jpeg", "image/png"] }, (line) =>
+      line
+        .pipe({ metadata: { openApi: true } })
+        .pipe(validateFile(z.file().mime(["image/png", "image/jpeg"])))
+        .pipe(({ file }) => ({ type: file.type, size: file.size }))
+        .pipe(jsonResSend(response, 200)),
+    );
+    app.put({ path: "/avatar", contentTypes: ["application/json"] }, (line) =>
+      line.pipe({ metadata: { openApi: true } }).pipe(validateBody(z.object({ imageUrl: z.string() }))),
+    );
+
+    const { document, warnings } = swagger(app, { info });
+    expect(warnings).toEqual([]);
+    expect(document.paths?.["/avatar"]?.put?.requestBody).toMatchObject({
+      required: false,
+      content: { "application/json": { schema: { properties: { imageUrl: { type: "string" } } } } },
+    });
+    const requestBody = document.paths?.["/avatar"]?.put?.requestBody;
+    const content = requestBody && "content" in requestBody ? requestBody.content : undefined;
+    expect(Object.keys(content ?? {})).toEqual(["image/png", "image/jpeg", "application/json"]);
+    expect(content?.["image/png"]).toEqual({});
+    expect(content?.["image/jpeg"]).toEqual({});
+    await expectOpenApiDocument(document);
+
+    app.compile();
+    const server = await app.mount({ port: 0, hostname: "127.0.0.1" });
+    try {
+      const address = server.address();
+      if (typeof address !== "object" || address === null) throw new Error("Expected a TCP server address");
+      const url = `http://127.0.0.1:${address.port}/avatar`;
+      for (const type of ["image/png", "image/jpeg"]) {
+        const sent = await fetch(url, {
+          method: "PUT",
+          headers: { "content-type": type },
+          body: Uint8Array.of(0, 1, 255),
+        });
+        expect(sent.status).toBe(200);
+        expect(await sent.json()).toEqual({ type, size: 3 });
+      }
+      const unsupported = await fetch(url, {
+        method: "PUT", headers: { "content-type": "image/gif" }, body: Uint8Array.of(0),
+      });
+      expect(unsupported.status).toBe(415);
+      expect(await unsupported.json()).toMatchObject({
+        allowedContentTypes: ["application/json", "image/jpeg", "image/png"],
+      });
+    } finally {
+      await server[Symbol.asyncDispose]();
+    }
+  });
+
+  it("reports a missing route content type instead of inferring one from a file schema", () => {
+    const app = router();
+    app.put("/avatar", (line) =>
+      line.pipe(validateFile(z.file().mime("image/png"))).pipe({ metadata: { openApi: true } }),
+    );
+
+    const { document, warnings } = swagger(app, { info });
+    expect(document.paths?.["/avatar"]?.put?.requestBody).toBeUndefined();
+    expect(warnings).toEqual([
       {
-        code: "raw-file-body-unsupported",
+        code: "raw-file-body-content-type-missing",
         operation: { method: "put", path: "/avatar" },
-        message: "Raw file request bodies cannot be projected because their media type is not present in metadata.",
+        message: "Declare contentTypes on the route to document its raw file request body.",
       },
     ]);
-    await expectOpenApiDocument(result.document);
   });
 
   it("omits unsupported pieces and returns structured warnings", () => {

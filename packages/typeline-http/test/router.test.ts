@@ -75,7 +75,9 @@ describe("router", () => {
 
     app.route({ method: "POST", path: "/upload", contentTypes: ["multipart/form-data"] }, (line) => line);
 
-    expect(app.lines[0]?.metadata).toEqual([{ route: { method: "POST", path: "/upload" } }]);
+    expect(app.lines[0]?.metadata).toEqual([
+      { route: { method: "POST", path: "/upload", contentTypes: ["multipart/form-data"] } },
+    ]);
   });
 
   it("applies a scope prefix to descendant routes", () => {
@@ -309,6 +311,13 @@ describe("HTTP route resolver", () => {
     expect(() => duplicate.on(definition("GET", "/items/:name"), outputLine("second"))).toThrow(
       expect.objectContaining({ code: AmbiguousRouteError.code }),
     );
+
+    const mediaVariants = httpRouteResolver();
+    mediaVariants.on(definition("POST", "/forms", ["application/json"]), outputLine("json"));
+    mediaVariants.on(definition("POST", "/forms", ["application/x-www-form-urlencoded"]), outputLine("form"));
+    expect(() =>
+      mediaVariants.on(definition("POST", "/forms", ["Application/JSON; charset=utf-8"]), outputLine("duplicate")),
+    ).toThrow(DuplicateRouteError);
 
     const unrestricted = httpRouteResolver();
     unrestricted.on(definition("POST", "/files", undefined), outputLine("any"));

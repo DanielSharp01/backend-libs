@@ -154,7 +154,7 @@ function contentTypesOverlap(left: readonly string[] | undefined, right: readonl
   return left === undefined || right === undefined || left.some((contentType) => right.includes(contentType));
 }
 
-function normalizeHttpRoutePath(path: string): string {
+export function normalizeHttpRoutePath(path: string): string {
   const normalized = path.replace(/^\/+|\/+$/g, "");
   return normalized === "" ? "/" : `/${normalized}`;
 }
