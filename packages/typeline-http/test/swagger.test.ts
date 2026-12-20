@@ -9,9 +9,10 @@ import { httpError, swaggerErrors } from "../src/documented-error";
 import { NotFound } from "../src/http-error";
 import type { HttpMetadata } from "../src/metadata";
 import { setRequestDefaults } from "../src/request";
-import { jsonResponseMeta, responseMeta } from "../src/respond";
+import { jsonResSend, jsonResponseMeta, responseMeta } from "../src/respond";
 import { defaultErrorHandler, router } from "../src/router";
 import { swagger } from "../src/swagger";
+import { throwIfNotFound } from "../src/throw-if-not-found";
 import {
   validateBody,
   validateCookies,
@@ -647,6 +648,56 @@ describe("documented HTTP errors", () => {
       content: { "application/json": { schema: { properties: { error: { const: "NotFound" } } } } },
     });
   });
+});
+
+it("documents and returns a 404 only for a nullish lookup result", async () => {
+  const app = router();
+  const api = app.use({ metadata: { openApi: true } });
+  const resultSchema = z.union([z.literal(false), z.object({ id: z.string() })]);
+  const cases = [
+    { path: "/missing", lookup: null, status: 404 },
+    { path: "/absent", lookup: undefined, status: 404 },
+    { path: "/false", lookup: false, status: 200 },
+    { path: "/found", lookup: { id: "item-1" }, status: 200 },
+  ] as const;
+
+  for (const { path, lookup } of cases) {
+    api.get(path, (line) =>
+      line.pipe(() => lookup).pipe(throwIfNotFound()).pipe(jsonResSend(resultSchema, 200)),
+    );
+  }
+
+  const { document, warnings } = swagger(app, { info });
+  expect(warnings).toEqual([]);
+  await expectOpenApiDocument(document);
+  const expectedError = { error: "NotFound", statusCode: 404 };
+  for (const { path } of cases) {
+    expect(document.paths?.[path]?.get?.responses?.["404"]).toMatchObject({
+      content: { "application/json": {
+        schema: {
+          properties: {
+            error: { const: expectedError.error },
+            statusCode: { const: expectedError.statusCode },
+          },
+          required: ["error", "statusCode"],
+        },
+      } },
+    });
+  }
+
+  app.compile();
+  const server = await app.mount({ port: 0, hostname: "127.0.0.1" });
+  try {
+    const address = server.address();
+    if (typeof address !== "object" || address === null) throw new Error("Expected a TCP server address");
+    for (const { path, lookup, status } of cases) {
+      const sent = await fetch(`http://127.0.0.1:${address.port}${path}`);
+      expect(sent.status).toBe(status);
+      expect(await sent.json()).toEqual(lookup ?? expectedError);
+    }
+  } finally {
+    await server[Symbol.asyncDispose]();
+  }
 });
 
 async function expectOpenApiDocument(document: unknown): Promise<void> {

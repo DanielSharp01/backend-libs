@@ -4,6 +4,7 @@ import type { Server as HttpsServer } from "node:https";
 import { expectTypeOf } from "vitest";
 
 import { router, type HttpContext, type RootRouter, type Router } from "../src/router";
+import { throwIfNotFound } from "../src/throw-if-not-found";
 
 interface AppContext extends HttpContext {
   services: { users: { find(id: string): Promise<{ id: string }> } };
@@ -38,6 +39,18 @@ authenticated.post({ path: "/users", contentTypes: ["application/json", "multipa
 authenticated.route({ method: "OPTIONS", path: "/users", contentTypes: ["application/json"] }, (line) => line);
 authenticated.post({ path: "/unrestricted" }, (line) => line);
 authenticated.route({ method: "PUT", path: "/raw-file" }, (line) => line);
+
+declare function findItem(): Promise<{ id: string } | null | undefined>;
+
+app.get("/item", (line) =>
+  line.pipe(() => findItem()).pipe(throwIfNotFound()).pipe((item) => {
+    expectTypeOf(item).toEqualTypeOf<{ id: string }>();
+    return item;
+  }),
+);
+
+declare const maybeFalse: false | null | undefined;
+expectTypeOf(throwIfNotFound<false>().mw(maybeFalse)).toEqualTypeOf<false>();
 
 expectTypeOf(app.requestListener()).toBeFunction();
 expectTypeOf(app.mount({ port: 0, http: { requestTimeout: 1_000 } })).toEqualTypeOf<

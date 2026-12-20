@@ -77,6 +77,7 @@ describe("public API", () => {
         "setRequestDefaults",
         "swagger",
         "swaggerErrors",
+        "throwIfNotFound",
         "validateBody",
         "validateCookies",
         "validateFile",

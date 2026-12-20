@@ -104,6 +104,8 @@ export type { OpenApiDocument, SwaggerBuildResult, SwaggerOptions, SwaggerWarnin
 export { router, defaultErrorHandler } from "./router";
 export type { HttpContext, MountOptions, RootRouter, Router, RouterOptions } from "./router";
 
+export { throwIfNotFound } from "./throw-if-not-found";
+
 export {
   validateBody,
   validateCookies,
