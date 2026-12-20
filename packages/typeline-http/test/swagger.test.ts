@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { validate } from "@hyperjump/json-schema/openapi-3-1";
+import { registerSchema, unregisterSchema, validate } from "@hyperjump/json-schema/openapi-3-1";
 import { tapInput } from "@danielsharp/typeline";
 import { zodReferences } from "@danielsharp/zod";
 
+import { httpError, swaggerErrors } from "../src/documented-error";
+import { NotFound } from "../src/http-error";
 import type { HttpMetadata } from "../src/metadata";
 import { jsonResponseMeta, responseMeta } from "../src/respond";
-import { router } from "../src/router";
+import { defaultErrorHandler, router } from "../src/router";
 import { swagger } from "../src/swagger";
 import {
   validateBody,
@@ -450,6 +452,121 @@ describe("Swagger", () => {
       expect.objectContaining({ code: "reference-direction-conflict", referenceName: "Shared" }),
     ]);
     await expectOpenApiDocument(result.document);
+  });
+});
+
+describe("documented HTTP errors", () => {
+  class ItemConflict extends Error {
+    constructor(readonly id: string) {
+      super("private persistence message");
+    }
+  }
+
+  const itemConflict = httpError(ItemConflict, {
+    status: 409,
+    key: "item-conflict",
+    description: "An item already has this ID",
+    fields: z.object({ id: z.string() }),
+    toFields: (error) => ({ id: error.id }),
+  });
+  const itemLocked = httpError(RangeError, {
+    status: 409,
+    key: "item-locked",
+    description: "An item cannot be changed while it is locked",
+  });
+
+  it("documents both registered variants and sends a body the document accepts", async () => {
+    const app = router({ onError: defaultErrorHandler([itemConflict, itemLocked]) });
+    app.scope("/api").use(swaggerErrors([itemConflict])).get("/items", (line) =>
+      line
+        .pipe({ metadata: { openApi: true } })
+        .pipe(swaggerErrors([itemConflict, itemLocked]))
+        .pipe(() => {
+          throw new ItemConflict("item-1");
+        }),
+    );
+
+    const { document, warnings } = swagger(app, { info });
+    const operation = document.paths?.["/api/items"]?.get;
+    const response = operation?.responses?.["409"];
+    expect(warnings).toEqual([]);
+    expect(Object.keys(operation?.responses ?? {})).toEqual(["409"]);
+    expect(response).toMatchObject({
+      description: "An item already has this ID\n\nAn item cannot be changed while it is locked",
+      content: { "application/json": { schema: { oneOf: [expect.any(Object), expect.any(Object)] } } },
+    });
+    await expectOpenApiDocument(document);
+
+    const uri = "https://typeline-http.test/schemas/documented-error-response";
+    const schema = response && "content" in response ? response.content?.["application/json"]?.schema : undefined;
+    if (typeof schema !== "object" || schema === null) throw new Error("Expected an inline response schema");
+    registerSchema(JSON.parse(JSON.stringify({
+      $schema: "https://spec.openapis.org/oas/3.1/dialect/base",
+      $id: uri,
+      ...schema,
+    })));
+    try {
+      app.compile();
+      const server = await app.mount({ port: 0, hostname: "127.0.0.1" });
+      try {
+        const address = server.address();
+        if (typeof address !== "object" || address === null) throw new Error("Expected a TCP server address");
+        const sent = await fetch(`http://127.0.0.1:${address.port}/api/items`);
+        const body = z.record(z.string(), z.json()).parse(await sent.json());
+        expect(sent.status).toBe(409);
+        expect(body).toEqual({ error: "Conflict", statusCode: 409, key: "item-conflict", id: "item-1" });
+        expect((await validate(uri, body)).valid).toBe(true);
+        expect((await validate(uri, { ...body, id: 1 })).valid).toBe(false);
+      } finally {
+        await server[Symbol.asyncDispose]();
+      }
+    } finally {
+      unregisterSchema(uri);
+    }
+  });
+
+  it("warns for mapped declarations absent from the actual handler, even if a key matches", () => {
+    const sameKey = httpError(ItemConflict, { status: 409, key: "item-conflict" });
+    const handlers = [defaultErrorHandler([sameKey]), () => undefined];
+    for (const onError of handlers) {
+      const app = router({ onError });
+      app.get("/items", (line) =>
+        line.pipe({ metadata: { openApi: true } }).pipe(swaggerErrors([itemConflict, itemConflict, itemLocked])),
+      );
+      app.get("/hidden", (line) => line.pipe(swaggerErrors([itemConflict])));
+
+      const { warnings } = swagger(app, { info });
+      expect(warnings).toEqual([
+        expect.objectContaining({
+          code: "unregistered-http-error",
+          key: "item-conflict",
+          operation: { method: "get", path: "/items" },
+        }),
+        expect.objectContaining({
+          code: "unregistered-http-error",
+          key: "item-locked",
+          operation: { method: "get", path: "/items" },
+        }),
+      ]);
+    }
+  });
+
+  it("does not require handler registration for self-sending errors", () => {
+    class ItemNotFound extends NotFound {
+      static readonly status = 404;
+      static readonly schema = z.object({ error: z.literal("NotFound"), statusCode: z.literal(404) });
+    }
+
+    const app = router();
+    app.get("/items/:id", (line) =>
+      line.pipe({ metadata: { openApi: true } }).pipe(swaggerErrors([ItemNotFound])),
+    );
+    const { document, warnings } = swagger(app, { info });
+
+    expect(warnings).toEqual([]);
+    expect(document.paths?.["/items/{id}"]?.get?.responses?.["404"]).toMatchObject({
+      content: { "application/json": { schema: { properties: { error: { const: "NotFound" } } } } },
+    });
   });
 });
 

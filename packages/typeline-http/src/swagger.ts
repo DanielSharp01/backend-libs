@@ -20,6 +20,7 @@ import {
 import type { ZodType } from "zod";
 
 import { JSON_CONTENT_TYPE, MULTIPART_CONTENT_TYPE, URL_ENCODED_CONTENT_TYPE } from "./content-type";
+import type { HttpErrorMapping } from "./documented-error";
 import {
   mergeHttpMetadata,
   type MergedHttpMetadata,
@@ -27,7 +28,7 @@ import {
   type SecurityScheme,
   toMergedHttpMetadata,
 } from "./metadata";
-import { type RootRouter } from "./router";
+import type { RootRouter } from "./router";
 
 export type OpenApiDocument = Omit<Document, "openapi"> & {
   openapi: "3.1.0";
@@ -45,6 +46,7 @@ export interface SwaggerBuildResult {
 
 type SwaggerWarningCode =
   | "duplicate-operation"
+  | "unregistered-http-error"
   | "orphan-path-parameter"
   | "raw-file-body-unsupported"
   | "reference-direction-conflict"
@@ -76,6 +78,7 @@ type SwaggerSchemaSource = SwaggerParameterSource | "body" | "component" | "resp
 
 export type SwaggerWarning =
   | (SwaggerWarningBase<"duplicate-operation"> & { readonly occurrences: number })
+  | (SwaggerWarningBase<"unregistered-http-error"> & { readonly key: string })
   | (SwaggerWarningBase<"orphan-path-parameter"> & { readonly parameter: string })
   | (SwaggerWarningBase<"reference-direction-conflict"> & { readonly referenceName: string })
   | SwaggerWarningBase<"request-body-semantics-undefined">
@@ -137,11 +140,13 @@ interface OperationCandidate {
 
 interface StagedSchema {
   readonly key: string;
+  readonly errorKey?: string;
 }
 
 interface StagedResponse {
   readonly status: number | "default";
   readonly schemas: readonly StagedSchema[];
+  readonly descriptions: ReadonlySet<string>;
 }
 
 interface StagedBody {
@@ -170,7 +175,7 @@ export function swagger(router: RootRouter<any, any, any>, options: SwaggerOptio
   const metadataPaths = router.lines.map((line) => line.metadata.map(toMergedHttpMetadata));
 
   const warningCollector = createWarningCollector();
-  const candidates = collectOperationCandidates(metadataPaths, warningCollector.add);
+  const candidates = collectOperationCandidates(metadataPaths, router.errorMappings, warningCollector.add);
   const projections: Record<string, SchemaProjection> = {};
   const projectionContexts = new Map<string, ProjectionContext>();
   let schemaIndex = 0;
@@ -279,6 +284,7 @@ export function swagger(router: RootRouter<any, any, any>, options: SwaggerOptio
 
 function collectOperationCandidates(
   metadataPaths: readonly (readonly MergedHttpMetadata[])[],
+  registeredErrors: ReadonlySet<HttpErrorMapping> | undefined,
   addWarning: (warning: SwaggerWarning) => void,
 ): OperationCandidate[] {
   const collected: OperationCandidate[] = [];
@@ -296,6 +302,16 @@ function collectOperationCandidates(
         message: `HTTP method ${JSON.stringify(metadata.route.method)} cannot be projected as an OpenAPI operation.`,
       });
       continue;
+    }
+
+    for (const { errorMapping } of metadata.responses ?? []) {
+      if (errorMapping === undefined || registeredErrors?.has(errorMapping)) continue;
+      addWarning({
+        code: "unregistered-http-error",
+        operation: identity,
+        key: errorMapping.key,
+        message: `HTTP error ${JSON.stringify(errorMapping.key)} is not registered on the router's error handler.`,
+      });
     }
 
     const key = `${method}\0${routePath.openApiPath}`;
@@ -354,7 +370,10 @@ function stageResponses(
   ) => string,
   addWarning: (warning: SwaggerWarning) => void,
 ): StagedResponse[] {
-  const grouped = new Map<number | "default", { schemas: StagedSchema[]; identities: Set<ZodType<any, any>> }>();
+  const grouped = new Map<
+    number | "default",
+    { schemas: StagedSchema[]; identities: Set<ZodType>; descriptions: Set<string> }
+  >();
   const { identity, metadata } = candidate;
 
   for (const rawResponse of metadata.responses ?? []) {
@@ -369,8 +388,12 @@ function stageResponses(
       continue;
     }
 
-    const group = grouped.get(status) ?? { schemas: [], identities: new Set() };
-    grouped.set(status, group);
+    let group = grouped.get(status);
+    if (!group) {
+      group = { schemas: [], identities: new Set(), descriptions: new Set() };
+      grouped.set(status, group);
+    }
+    if (rawResponse.description !== undefined) group.descriptions.add(rawResponse.description);
     const content = rawResponse.content;
     if (content === undefined) continue;
     if (content.contentType !== "application/json") {
@@ -395,10 +418,10 @@ function stageResponses(
     if (group.identities.has(content.schema)) continue;
     group.identities.add(content.schema);
     const key = stage(identity, "response", [content.schema], { io: "output" });
-    group.schemas.push({ key });
+    group.schemas.push(rawResponse.errorMapping ? { key, errorKey: rawResponse.errorMapping.key } : { key });
   }
 
-  return [...grouped.entries()].map(([status, group]) => ({ status, schemas: group.schemas }));
+  return [...grouped.entries()].map(([status, { schemas, descriptions }]) => ({ status, schemas, descriptions }));
 }
 
 function appendSchemaWarnings(
@@ -680,13 +703,25 @@ function parameterObject(
 function projectResponses(responses: readonly StagedResponse[], converted: ZodJsonSchemasResult): ResponsesObject {
   const projected: Record<string, ResponseObject> = {};
   for (const response of responses) {
-    const schemas = response.schemas.flatMap(({ key }) => {
+    const schemas: JsonSchema[] = [];
+    const errorKeys = new Set<string>();
+    for (const { key, errorKey } of response.schemas) {
       const schema = converted.schemas[key];
-      return schema === undefined ? [] : [schema];
-    });
-    const schema = schemas.length === 1 ? schemas[0] : schemas.length > 1 ? { anyOf: schemas } : undefined;
+      if (schema === undefined) continue;
+      schemas.push(schema);
+      if (errorKey !== undefined) errorKeys.add(errorKey);
+    }
+    const schema =
+      schemas.length > 1
+        ? errorKeys.size === schemas.length
+          ? { oneOf: schemas }
+          : { anyOf: schemas }
+        : schemas[0];
+    const description = response.descriptions.size
+      ? [...response.descriptions].join("\n\n")
+      : response.status === "default" ? "Response" : (STATUS_CODES[response.status] ?? "Response");
     projected[String(response.status)] = {
-      description: response.status === "default" ? "Response" : (STATUS_CODES[response.status] ?? "Response"),
+      description,
       ...(schema === undefined ? {} : { content: { "application/json": { schema: schema as SchemaObject } } }),
     };
   }
@@ -758,6 +793,8 @@ function createWarningCollector(): {
 
 function warningSubject(warning: SwaggerWarning): string {
   switch (warning.code) {
+    case "unregistered-http-error":
+      return warning.key;
     case "orphan-path-parameter":
     case "unsupported-parameter-shape":
     case "wildcard-path-approximated":

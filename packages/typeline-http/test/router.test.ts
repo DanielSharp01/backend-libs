@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { branch, catchErr, concurrently, Semaphore, stop, typeline, type TypelineBuilder } from "@danielsharp/typeline";
 
+import { httpError } from "../src/documented-error";
 import {
   AmbiguousRouteError,
   DuplicateRouteError,
@@ -13,26 +14,12 @@ import {
   RouterCompiledError,
   RouterNotCompiledError,
 } from "../src/errors";
-import {
-  BadRequest,
-  type HttpError,
-  ImATeapot,
-  InternalServerError,
-  MethodNotAllowed,
-  NotFound,
-  UnsupportedMediaType,
-} from "../src/http-error";
+import { type HttpError, ImATeapot } from "../src/http-error";
 import type { HttpMetadata } from "../src/metadata";
 import { httpRequest } from "../src/request";
 import type { HttpResponse } from "../src/response";
 import { httpRouteResolver } from "../src/resolver";
-import {
-  builtinErrorMapping,
-  defaultErrorHandler,
-  router,
-  type HttpContext,
-  type RouteDefinition,
-} from "../src/router";
+import { defaultErrorHandler, router, type HttpContext, type RouteDefinition } from "../src/router";
 
 describe("router", () => {
   it("builds a route from the current middleware stage", async () => {
@@ -100,10 +87,10 @@ describe("router", () => {
   });
 
   it("reports uncompiled resolution through the listener error handler", () => {
-    const app = router<HttpContext>();
-    app.get("/items", (line) => line);
     const onError = vi.fn();
-    const listener = app.requestListener({ onError });
+    const app = router<HttpContext>({ onError });
+    app.get("/items", (line) => line);
+    const listener = app.requestListener();
 
     listener(rawRequest("GET", "/items"), rawResponse());
 
@@ -115,11 +102,11 @@ describe("router", () => {
   });
 
   it("resolves from a request listener after explicit compilation", () => {
-    const app = router<HttpContext>();
+    const onError = vi.fn();
+    const app = router<HttpContext>({ onError });
     app.get("/items", (line) => line);
     app.compile();
-    const onError = vi.fn();
-    const listener = app.requestListener({ onError });
+    const listener = app.requestListener();
 
     expect(() => listener(rawRequest("GET", "/items"), rawResponse())).not.toThrow();
     expect(onError).not.toHaveBeenCalled();
@@ -156,7 +143,8 @@ describe("router", () => {
   ] satisfies Array<readonly [string, TypelineBuilder<{}, any, HttpContext, HttpMetadata>]>)(
     "does not send a stop raised %s to the user error handler",
     async (_kind, build) => {
-      const app = router<HttpContext>();
+      const onError = vi.fn();
+      const app = router<HttpContext>({ onError });
       const entered = vi.fn();
       app.get("/stop", (line) =>
         build(
@@ -167,8 +155,7 @@ describe("router", () => {
         ),
       );
       app.compile();
-      const onError = vi.fn();
-      const listener = app.requestListener({ onError });
+      const listener = app.requestListener();
 
       listener(rawRequest("GET", "/stop"), rawResponse());
 
@@ -180,15 +167,15 @@ describe("router", () => {
 
   it("still sends ordinary route failures to the user error handler", async () => {
     const failure = new Error("route failed");
-    const app = router<HttpContext>();
+    const onError = vi.fn();
+    const app = router<HttpContext>({ onError });
     app.get("/failure", (line) =>
       line.pipe(() => {
         throw failure;
       }),
     );
     app.compile();
-    const onError = vi.fn();
-    const listener = app.requestListener({ onError });
+    const listener = app.requestListener();
 
     listener(rawRequest("GET", "/failure"), rawResponse());
 
@@ -340,46 +327,66 @@ describe("HTTP route resolver", () => {
   });
 });
 
-describe("built-in error mapping", () => {
-  it("preserves HTTP errors and maps router errors", () => {
-    const teapot = new ImATeapot();
+describe("default error handler", () => {
+  it("answers self-sending and built-in errors before app declarations", async () => {
+    const handler = defaultErrorHandler([httpError(Error, { status: 409, key: "mapped" })]);
     const route = { method: "GET", path: "/items", contentType: "application/json" };
-    expect(builtinErrorMapping(teapot)).toBe(teapot);
-    expect(builtinErrorMapping(new RouteNotMatchedError({ status: "path-not-found" }, route))).toBeInstanceOf(NotFound);
-    const methodNotAllowed = builtinErrorMapping(
-      new RouteNotMatchedError({ status: "method-not-allowed", allowedMethods: ["GET", "POST"] }, route),
-    );
-    expect(methodNotAllowed).toBeInstanceOf(MethodNotAllowed);
-    expect(methodNotAllowed).toMatchObject({ details: { allowedMethods: ["GET", "POST"] } });
-    const unsupportedMediaType = builtinErrorMapping(
-      new RouteNotMatchedError(
-        {
-          status: "unsupported-media-type",
-          allowedMethods: ["POST"],
-          allowedContentTypes: ["application/json"],
-        },
-        route,
-      ),
-    );
-    expect(unsupportedMediaType).toBeInstanceOf(UnsupportedMediaType);
-    expect(unsupportedMediaType).toMatchObject({ details: { allowedContentTypes: ["application/json"] } });
-    expect(builtinErrorMapping(new MalformedPathEncodingError("%", new URIError()))).toBeInstanceOf(BadRequest);
-    expect(builtinErrorMapping(new Error("unknown"))).toBeInstanceOf(InternalServerError);
+    const cases = [
+      [new ImATeapot(), 418, {}],
+      [new RouteNotMatchedError({ status: "path-not-found" }, route), 404, {}],
+      [
+        new RouteNotMatchedError({ status: "method-not-allowed", allowedMethods: ["GET", "POST"] }, route),
+        405,
+        { allowedMethods: ["GET", "POST"] },
+      ],
+      [
+        new RouteNotMatchedError(
+          { status: "unsupported-media-type", allowedMethods: ["POST"], allowedContentTypes: ["application/json"] },
+          route,
+        ),
+        415,
+        { allowedContentTypes: ["application/json"] },
+      ],
+      [new MalformedPathEncodingError("%", new URIError()), 400, {}],
+    ] as const;
+
+    for (const [error, statusCode, fields] of cases) {
+      const { request, status, send } = errorResponse();
+      await handler(error, {}, request);
+      expect(status).toHaveBeenCalledWith(statusCode);
+      expect(send).toHaveBeenCalledWith({ error: expect.any(String), statusCode, ...fields });
+    }
   });
 
-  it("absorbs and reports failures while sending a mapped HTTP error", async () => {
+  it("uses the first matching declaration and does not expose unmapped error messages", async () => {
+    const handler = defaultErrorHandler([
+      httpError(TypeError, { status: 400, key: "skip", when: () => false }),
+      httpError(TypeError, { status: 409, key: "first" }),
+      httpError(Error, { status: 422, key: "later", when: (error) => error instanceof TypeError }),
+    ]);
+    const mapped = errorResponse();
+    await handler(new TypeError("private message"), {}, mapped.request);
+    expect(mapped.status).toHaveBeenCalledWith(409);
+    expect(mapped.send).toHaveBeenCalledWith({ error: "Conflict", statusCode: 409, key: "first" });
+
+    const unmapped = errorResponse();
+    await handler(new Error("private message"), {}, unmapped.request);
+    expect(unmapped.status).toHaveBeenCalledWith(500);
+    expect(unmapped.send).toHaveBeenCalledWith({ error: "InternalServerError", statusCode: 500 });
+  });
+
+  it("absorbs and reports failures while sending a self-sending HTTP error", async () => {
     const sendFailure = new Error("send failed");
     const send = vi.fn(() => {
       throw sendFailure;
     });
-    const mappedError = Object.assign(new Error("mapped"), { send }) satisfies HttpError;
-    const mapper = vi.fn(() => mappedError);
+    const httpError = Object.assign(new Error("sendable"), { send }) satisfies HttpError;
     const report = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const request = context("GET", "/items");
 
     try {
       await expect(
-        defaultErrorHandler(mapper)(new Error("route failed"), { item: 1 }, request),
+        defaultErrorHandler()(httpError, { item: 1 }, request),
       ).resolves.toBeUndefined();
       expect(send).toHaveBeenCalledWith(request.res);
       expect(report).toHaveBeenCalledWith(expect.any(String), sendFailure);
@@ -388,11 +395,17 @@ describe("built-in error mapping", () => {
     }
   });
 
-  it("absorbs and reports mapper failures", async () => {
-    const mapperFailure = new Error("mapper failed");
-    const handler = defaultErrorHandler(() => {
-      throw mapperFailure;
-    });
+  it("absorbs and reports failures while matching a declaration", async () => {
+    const mapperFailure = new Error("matcher failed");
+    const handler = defaultErrorHandler([
+      httpError(Error, {
+        status: 409,
+        key: "failed",
+        when: () => {
+          throw mapperFailure;
+        },
+      }),
+    ]);
     const report = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
     try {
@@ -403,6 +416,14 @@ describe("built-in error mapping", () => {
     }
   });
 });
+
+function errorResponse() {
+  const request = context("GET", "/items");
+  const status = vi.fn(() => request.res);
+  const send = vi.fn(() => request.res);
+  Object.assign(request.res, { status, send, wrapUnsendable: () => undefined, header: () => request.res });
+  return { request, status, send };
+}
 
 function definition(
   method: RouteDefinition["method"],

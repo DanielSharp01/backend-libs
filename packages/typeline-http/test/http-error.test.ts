@@ -1,9 +1,28 @@
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
+import { httpError } from "../src/documented-error";
 import { ResponseAlreadyCommittedError, ResponseAlreadyEndedError } from "../src/errors";
 import * as httpErrors from "../src/http-error";
 import { ImATeapot, InternalServerError, isHttpError, MethodNotAllowed } from "../src/http-error";
 import type { HttpResponse } from "../src/response";
+
+describe("HTTP error declarations", () => {
+  it.each(["error", "statusCode", "key"])("rejects a custom field that overrides %s", (field) => {
+    expect(() =>
+      httpError(Error, {
+        status: 409,
+        key: "already-exists",
+        fields: z.object({ [field]: z.string() }),
+        toFields: () => ({ [field]: "override" }),
+      }),
+    ).toThrow(`reserved "${field}"`);
+  });
+
+  it.each([399, 400.5, 600])("rejects %s as an error status", (status) => {
+    expect(() => httpError(Error, { status, key: "invalid-status" })).toThrow(TypeError);
+  });
+});
 
 describe("HTTP errors", () => {
   it("sends its status, canonical name, and user details as JSON", () => {

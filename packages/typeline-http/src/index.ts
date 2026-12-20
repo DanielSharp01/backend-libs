@@ -64,6 +64,9 @@ export {
 } from "./http-error";
 export type { HttpError, HttpErrorDetails } from "./http-error";
 
+export { httpError, swaggerErrors } from "./documented-error";
+export type { DocumentedHttpError, HttpErrorMapping } from "./documented-error";
+
 export type { HttpBodyMetadata, HttpMetadata, HttpRouteMetadata } from "./metadata";
 
 export { setRequestDefaults } from "./request";
@@ -98,8 +101,8 @@ export type { ResRedirectOptions } from "./respond";
 export { swagger } from "./swagger";
 export type { OpenApiDocument, SwaggerBuildResult, SwaggerOptions, SwaggerWarning } from "./swagger";
 
-export { router, builtinErrorMapping, defaultErrorHandler } from "./router";
-export type { HttpContext, MountOptions, RootRouter, Router } from "./router";
+export { router, defaultErrorHandler } from "./router";
+export type { HttpContext, MountOptions, RootRouter, Router, RouterOptions } from "./router";
 
 export {
   validateBody,

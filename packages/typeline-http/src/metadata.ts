@@ -1,6 +1,8 @@
 import { unique } from "@danielsharp/common";
 import type { ZodFile, ZodType } from "zod";
 
+import type { HttpErrorMapping } from "./documented-error";
+
 export interface HttpRouteMetadata {
   method: string;
   path: string;
@@ -13,6 +15,8 @@ export interface HttpBodyMetadata {
 
 interface HttpResponseMetadata {
   status: number | "default";
+  description?: string;
+  errorMapping?: HttpErrorMapping;
   content?: {
     contentType: "application/json";
     schema: ZodType<any, any>;

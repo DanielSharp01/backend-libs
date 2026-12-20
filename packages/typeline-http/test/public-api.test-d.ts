@@ -1,9 +1,9 @@
 import { expectTypeOf } from "vitest";
 
 import {
-  builtinErrorMapping,
   defaultErrorHandler,
   flashCookie,
+  httpError,
   jsonResSend,
   jsonResponseMeta,
   resEnd,
@@ -12,6 +12,7 @@ import {
   router,
   setRequestDefaults,
   swagger,
+  swaggerErrors,
   validateBody,
   validateFile,
   validateMultipart,
@@ -32,9 +33,9 @@ import {
 import { httpContext, httpRequest, httpResponse, isHttpResponse } from "../src/node";
 
 expectTypeOf(router).toBeFunction();
-expectTypeOf(builtinErrorMapping).toBeFunction();
 expectTypeOf(defaultErrorHandler).toBeFunction();
 expectTypeOf(flashCookie).toBeFunction();
+expectTypeOf(httpError).toBeFunction();
 expectTypeOf(jsonResSend).toBeFunction();
 expectTypeOf(jsonResponseMeta).toBeFunction();
 expectTypeOf(resEnd).toBeFunction();
@@ -42,6 +43,7 @@ expectTypeOf(resRedirect).toBeFunction();
 expectTypeOf(responseMeta).toBeFunction();
 expectTypeOf(setRequestDefaults).toBeFunction();
 expectTypeOf(swagger).toBeFunction();
+expectTypeOf(swaggerErrors).toBeFunction();
 expectTypeOf(validateBody).toBeFunction();
 expectTypeOf(validateFile).toBeFunction();
 expectTypeOf(validateMultipart).toBeFunction();

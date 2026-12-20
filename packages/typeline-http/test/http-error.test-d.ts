@@ -1,5 +1,7 @@
 import { expectTypeOf } from "vitest";
+import { z } from "zod";
 
+import { httpError } from "../src/documented-error";
 import {
   BadRequest,
   Forbidden,
@@ -27,3 +29,30 @@ expectTypeOf(new JsonHttpError("CustomHttpError", 599, { message: "custom" })).t
 new InternalServerError({ error: "Override" });
 // @ts-expect-error Reserved payload keys cannot be supplied as user details.
 new InternalServerError({ statusCode: 200 });
+
+class ItemConflict extends Error {
+  constructor(readonly id: string) {
+    super();
+  }
+}
+
+httpError(ItemConflict, {
+  status: 409,
+  key: "item-conflict",
+  fields: z.object({ id: z.string() }),
+  toFields: (error) => {
+    expectTypeOf(error).toEqualTypeOf<ItemConflict>();
+    return { id: error.id };
+  },
+});
+
+httpError(ItemConflict, {
+  status: 409,
+  key: "item-conflict",
+  fields: z.object({ id: z.string() }),
+  // @ts-expect-error The selected fields must have the schema's output type.
+  toFields: () => ({ id: 1 }),
+});
+
+// @ts-expect-error Declared extra fields need a runtime selector.
+httpError(ItemConflict, { status: 409, key: "item-conflict", fields: z.object({ id: z.string() }) });

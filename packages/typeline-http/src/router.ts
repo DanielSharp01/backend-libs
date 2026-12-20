@@ -22,8 +22,8 @@ import {
   type Typeline,
   type TypelineBuilder,
 } from "@danielsharp/typeline";
-import type { ZodType } from "zod";
 
+import type { HttpErrorMapping } from "./documented-error";
 import {
   BodyFormatError,
   BodySizeError,
@@ -56,10 +56,18 @@ export interface HttpContext {
   res: HttpResponse;
 }
 
+type ErrorHandler<TContext extends HttpContext> = {
+  (error: unknown, input: unknown, context: TContext): Awaitable<unknown>;
+  readonly errorMappings?: ReadonlySet<HttpErrorMapping>;
+};
+
+export interface RouterOptions<TContext extends HttpContext> {
+  onError?: ErrorHandler<TContext>;
+}
+
 interface MountBaseOptions {
   port: number;
   hostname?: string;
-  onError: (error: unknown, input: unknown, context: HttpContext) => Awaitable<any>;
 }
 
 interface HttpMountOptions extends MountBaseOptions {
@@ -121,38 +129,39 @@ export interface Router<TInitial, TCurrent, TContext> {
 
 export interface RootRouter<TInitial, TCurrent, TContext> extends Router<TInitial, TCurrent, TContext> {
   readonly lines: Typeline<any, any, TContext, HttpMetadata>[];
+  readonly errorMappings: ReadonlySet<HttpErrorMapping> | undefined;
   compile(): void;
   mount(options: HttpMountOptions): Promise<HttpServer>;
   mount(options: HttpsMountOptions): Promise<HttpsServer>;
-  requestListener(options: Pick<MountBaseOptions, "onError">): RequestListener;
+  requestListener(): RequestListener;
 }
 
-export function router<TContext extends HttpContext>(): RootRouter<{}, {}, TContext> {
+export function router<TContext extends HttpContext = HttpContext>(
+  { onError = fallbackErrorHandler }: RouterOptions<TContext> = {},
+): RootRouter<{}, {}, TContext> {
   const resolver = httpRouteResolver();
-
-  let onUserError: (error: unknown, input: unknown, context: TContext) => Awaitable<any>;
 
   const internal = routerInternal<TContext>({
     scope: "",
     resolver,
     lines: [typeline()],
-    onError: (...args) => onUserError(...args),
+    onError,
   });
 
   return {
     ...internal,
+    errorMappings: onError.errorMappings,
     get lines() {
       return resolver.lines;
     },
-    requestListener(options: Pick<MountBaseOptions, "onError">) {
-      onUserError = options.onError;
+    requestListener() {
       return (request, response) => {
         const context = httpContext(request, response);
         try {
           const line = resolver.resolve(context);
           line.push({}, context).catch(() => undefined);
         } catch (error) {
-          onUserError(error, {}, context as TContext);
+          onError(error, {}, context as TContext);
         }
       };
     },
@@ -160,12 +169,11 @@ export function router<TContext extends HttpContext>(): RootRouter<{}, {}, TCont
       resolver.compile();
     },
     async mount(options: MountOptions) {
-      onUserError = options.onError;
       if (options.http !== undefined && options.https !== undefined) {
         throw new TypeError('The "http" and "https" mount options are mutually exclusive.');
       }
 
-      const listener = this.requestListener(options);
+      const listener = this.requestListener();
       const server =
         options.https !== undefined
           ? createHttpsServer(options.https, listener)
@@ -256,10 +264,7 @@ export function httpContext(request: IncomingMessage, response: ServerResponse):
   return { req: httpRequest(request), res: httpResponse(response) };
 }
 
-export function builtinErrorMapping(error: unknown): HttpError {
-  if (isHttpError(error)) {
-    return error;
-  }
+function builtInRequestError(error: unknown): HttpError | undefined {
   if (RouteNotMatchedError.is(error)) {
     switch (error.resolution.status) {
       case "method-not-allowed":
@@ -290,21 +295,35 @@ export function builtinErrorMapping(error: unknown): HttpError {
   if (HeaderFormatError.is(error)) {
     return new BadRequest({ header: error.headerName });
   }
-  return new InternalServerError();
+  return undefined;
 }
 
-export function defaultErrorHandler(
-  mapper: (error: unknown, input: unknown, context: HttpContext) => HttpError | undefined,
-) {
-  return async (error: unknown, input: unknown, context: HttpContext) => {
-    try {
-      const httpError = mapper(error, input, context);
-      if (!httpError) {
-        return await builtinErrorMapping(error).send(context.res);
+export function defaultErrorHandler(mappings: readonly HttpErrorMapping[] = []): ErrorHandler<HttpContext> {
+  const registrations = new Set(mappings);
+
+  return Object.assign(
+    async (error: unknown, _input: unknown, { res }: HttpContext) => {
+      try {
+        const httpError = isHttpError(error) ? error : builtInRequestError(error);
+        if (httpError) {
+          await httpError.send(res);
+          return;
+        }
+
+        for (const mapping of registrations) {
+          const mapped = mapping.resolve(error);
+          if (!mapped) continue;
+          mapped.send(res);
+          return;
+        }
+
+        new InternalServerError().send(res);
+      } catch (fatalError) {
+        console.error("Error inside error handler", fatalError);
       }
-      await httpError.send(context.res);
-    } catch (fatalError) {
-      console.error("Error inside error handler", fatalError);
-    }
-  };
+    },
+    { errorMappings: registrations },
+  );
 }
+
+const fallbackErrorHandler = defaultErrorHandler();

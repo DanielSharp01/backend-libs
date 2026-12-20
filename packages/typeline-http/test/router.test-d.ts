@@ -9,7 +9,12 @@ interface AppContext extends HttpContext {
   services: { users: { find(id: string): Promise<{ id: string }> } };
 }
 
-const app = router<AppContext>();
+const app = router<AppContext>({
+  onError: (_error, _input, context) => {
+    expectTypeOf(context).toEqualTypeOf<AppContext>();
+    return context.res.send();
+  },
+});
 expectTypeOf(app).toEqualTypeOf<RootRouter<{}, {}, AppContext>>();
 expectTypeOf(app.compile()).toEqualTypeOf<void>();
 
@@ -34,11 +39,11 @@ authenticated.route({ method: "OPTIONS", path: "/users", contentTypes: ["applica
 authenticated.post({ path: "/unrestricted" }, (line) => line);
 authenticated.route({ method: "PUT", path: "/raw-file" }, (line) => line);
 
-expectTypeOf(app.requestListener({ onError: (_error, _input, context) => context.res.send() })).toBeFunction();
-expectTypeOf(app.mount({ port: 0, http: { requestTimeout: 1_000 }, onError: () => undefined })).toEqualTypeOf<
+expectTypeOf(app.requestListener()).toBeFunction();
+expectTypeOf(app.mount({ port: 0, http: { requestTimeout: 1_000 } })).toEqualTypeOf<
   Promise<HttpServer>
 >();
-expectTypeOf(app.mount({ port: 0, https: { key: "key", cert: "cert" }, onError: () => undefined })).toEqualTypeOf<
+expectTypeOf(app.mount({ port: 0, https: { key: "key", cert: "cert" } })).toEqualTypeOf<
   Promise<HttpsServer>
 >();
 
@@ -51,8 +56,8 @@ app.pipe((input: {}) => input);
 // @ts-expect-error Only the supported HTTP method union can be registered.
 app.route({ method: "CONNECT", path: "/tunnel", contentTypes: ["application/json"] }, (line) => line);
 
-// @ts-expect-error An error handler is required when creating a request listener.
-app.requestListener({});
+// @ts-expect-error The error handler is bound when constructing the router.
+app.requestListener({ onError: () => undefined });
 
-// @ts-expect-error An error handler is required when mounting.
-app.mount({ port: 0 });
+// @ts-expect-error Mounting cannot replace the bound error handler.
+app.mount({ port: 0, onError: () => undefined });
