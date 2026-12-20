@@ -4,11 +4,9 @@ import {
   defaultErrorHandler,
   flashCookie,
   httpError,
-  jsonResSend,
-  jsonResponseMeta,
-  resEnd,
-  resRedirect,
-  responseMeta,
+  jsonResponse,
+  noContent,
+  redirectResponse,
   router,
   setRequestDefaults,
   swagger,
@@ -36,11 +34,9 @@ expectTypeOf(router).toBeFunction();
 expectTypeOf(defaultErrorHandler).toBeFunction();
 expectTypeOf(flashCookie).toBeFunction();
 expectTypeOf(httpError).toBeFunction();
-expectTypeOf(jsonResSend).toBeFunction();
-expectTypeOf(jsonResponseMeta).toBeFunction();
-expectTypeOf(resEnd).toBeFunction();
-expectTypeOf(resRedirect).toBeFunction();
-expectTypeOf(responseMeta).toBeFunction();
+expectTypeOf(jsonResponse).toBeFunction();
+expectTypeOf(noContent).toBeFunction();
+expectTypeOf(redirectResponse).toBeFunction();
 expectTypeOf(setRequestDefaults).toBeFunction();
 expectTypeOf(swagger).toBeFunction();
 expectTypeOf(swaggerErrors).toBeFunction();

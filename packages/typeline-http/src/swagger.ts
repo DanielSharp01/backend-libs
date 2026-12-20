@@ -92,7 +92,7 @@ export type SwaggerWarning =
   | (SwaggerWarningBase<"reference-direction-conflict"> & { readonly referenceName: string })
   | SwaggerWarningBase<"request-body-semantics-undefined">
   | SwaggerWarningBase<"raw-file-body-content-type-missing">
-  | (SwaggerWarningBase<"response-body-not-allowed"> & { readonly status: number | "default" })
+  | (SwaggerWarningBase<"response-body-not-allowed"> & { readonly status: number })
   | (SwaggerWarningBase<"schema-approximated"> & {
       readonly source: SwaggerSchemaSource;
       readonly reason: "bigint" | "bounded-date" | "non-json-literal";
@@ -150,9 +150,10 @@ interface StagedSchema {
 }
 
 interface StagedResponse {
-  readonly status: number | "default";
+  readonly status: number;
   readonly schemas: readonly StagedSchema[];
   readonly descriptions: ReadonlySet<string>;
+  readonly headers?: ResponseObject["headers"];
 }
 
 interface StagedBody {
@@ -427,8 +428,8 @@ function stageResponses(
   addWarning: (warning: SwaggerWarning) => void,
 ): StagedResponse[] {
   const grouped = new Map<
-    number | "default",
-    { schemas: StagedSchema[]; identities: Set<ZodType>; descriptions: Set<string> }
+    number,
+    { schemas: StagedSchema[]; identities: Set<ZodType>; descriptions: Set<string>; headers?: ResponseObject["headers"] }
   >();
   const { identity } = candidate;
 
@@ -452,6 +453,7 @@ function stageResponses(
         grouped.set(status, group);
       }
       if (rawResponse.description !== undefined) group.descriptions.add(rawResponse.description);
+      if (rawResponse.headers !== undefined) Object.assign(group.headers ??= {}, rawResponse.headers);
       const content = rawResponse.content;
       if (content === undefined) continue;
       if (content.contentType !== "application/json") {
@@ -464,7 +466,7 @@ function stageResponses(
         });
         continue;
       }
-      if (identity.method === "head" || (typeof status === "number" && bodylessStatuses.has(status))) {
+      if (identity.method === "head" || bodylessStatuses.has(status)) {
         addWarning({
           code: "response-body-not-allowed",
           operation: identity,
@@ -480,7 +482,9 @@ function stageResponses(
     }
   }
 
-  return [...grouped.entries()].map(([status, { schemas, descriptions }]) => ({ status, schemas, descriptions }));
+  return [...grouped.entries()].map(([status, { schemas, descriptions, headers }]) => ({
+    status, schemas, descriptions, ...(headers === undefined ? {} : { headers }),
+  }));
 }
 
 function appendSchemaWarnings(
@@ -778,9 +782,10 @@ function projectResponses(responses: readonly StagedResponse[], converted: ZodJs
         : schemas[0];
     const description = response.descriptions.size
       ? [...response.descriptions].join("\n\n")
-      : response.status === "default" ? "Response" : (STATUS_CODES[response.status] ?? "Response");
+      : (STATUS_CODES[response.status] ?? "Response");
     projected[String(response.status)] = {
       description,
+      ...(response.headers === undefined ? {} : { headers: response.headers }),
       ...(schema === undefined ? {} : { content: { "application/json": { schema: schema as SchemaObject } } }),
     };
   }
@@ -794,10 +799,8 @@ function parameterLocation(source: Exclude<SwaggerParameterSource, "params">): "
   return "query";
 }
 
-function isSupportedResponseStatus(status: unknown): status is number | "default" {
-  return (
-    status === "default" || (typeof status === "number" && Number.isInteger(status) && status >= 200 && status <= 599)
-  );
+function isSupportedResponseStatus(status: unknown): status is number {
+  return typeof status === "number" && Number.isInteger(status) && status >= 200 && status <= 599;
 }
 
 function schemaProperties(schema: JsonSchema): Record<string, JsonSchema> {

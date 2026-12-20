@@ -9,7 +9,7 @@ import { httpError, swaggerErrors } from "../src/documented-error";
 import { NotFound } from "../src/http-error";
 import type { HttpMetadata } from "../src/metadata";
 import { setRequestDefaults } from "../src/request";
-import { jsonResSend, jsonResponseMeta, resRedirect, responseMeta } from "../src/respond";
+import { jsonResponse, noContent, redirectResponse } from "../src/respond";
 import { defaultErrorHandler, router } from "../src/router";
 import { swagger } from "../src/swagger";
 import { throwIfNotFound } from "../src/throw-if-not-found";
@@ -159,7 +159,7 @@ describe("Swagger", () => {
         .pipe(validateCookies(z.object({ session: z.string().optional() })))
         .pipe(validateBody(body))
         .pipe({ metadata: { openApi: true, title: "Create user", description: "Creates one user", tags: ["users"] } })
-        .pipe(jsonResponseMeta(response, 201)),
+        .pipe(jsonResponse(response, 201)),
     );
 
     const result = swagger(app, { info, references });
@@ -240,10 +240,10 @@ describe("Swagger", () => {
         .pipe(validateQuery(second))
         .pipe(validateBody(first))
         .pipe(validateBody(second))
-        .pipe(jsonResponseMeta(first, 200))
-        .pipe(jsonResponseMeta(first, 200))
-        .pipe(responseMeta(200))
-        .pipe(jsonResponseMeta(second, 200))
+        .pipe(jsonResponse(first))
+        .pipe(jsonResponse(first))
+        .pipe(noContent(200))
+        .pipe(jsonResponse(second))
         .pipe({ metadata: { openApi: true } }),
     );
 
@@ -289,14 +289,13 @@ describe("Swagger", () => {
         .pipe(validateBody(json))
         .pipe({ metadata: { openApi: true, operationId: "createItem" } })
         .pipe(({ body }) => ({ id: body.name }))
-        .pipe(jsonResSend(z.object({ id: z.string() }), 201)),
+        .pipe(jsonResponse(z.object({ id: z.string() }), 201).describe("Item created").send()),
     );
     app.post({ path: "/items", contentTypes: ["application/x-www-form-urlencoded"] }, (line) =>
       line
         .pipe(validateUrlEncoded(form))
         .pipe({ metadata: { openApi: true, operationId: "createItem" } })
-        .pipe(() => "/items")
-        .pipe(resRedirect(303)),
+        .pipe(redirectResponse(303).describe("Back to items").send(() => "/items")),
     );
     app.post({ path: "/items", contentTypes: ["multipart/form-data"] }, (line) =>
       line.pipe(validateMultipart(multipart)).pipe({ metadata: { openApi: true } }),
@@ -307,7 +306,11 @@ describe("Swagger", () => {
 
     expect(operation?.operationId).toBe("createItem");
     expect(operation?.responses?.["201"]).toHaveProperty("content.application/json.schema.properties.id.type", "string");
-    expect(operation?.responses?.["303"]).toEqual({ description: "See Other" });
+    expect(operation?.responses?.["201"]).toHaveProperty("description", "Item created");
+    expect(operation?.responses?.["303"]).toEqual({
+      description: "Back to items",
+      headers: { Location: { required: true, schema: { type: "string", format: "uri-reference" } } },
+    });
     expect(operation?.responses?.["400"]).toHaveProperty("content.application/json.schema.properties.key.const", "invalid-request");
     expect(operation?.requestBody).toEqual({
       required: false,
@@ -376,13 +379,13 @@ describe("Swagger", () => {
   it("takes an explicit ID and responses from a later media variant without a body schema", () => {
     const app = router();
     app.post({ path: "/items", contentTypes: ["application/json"] }, (line) =>
-      line.pipe({ metadata: { openApi: true } }).pipe(responseMeta(200)),
+      line.pipe({ metadata: { openApi: true } }).pipe(noContent(200)),
     );
     app.post({ path: "/items", contentTypes: ["application/x-www-form-urlencoded"] }, (line) =>
-      line.pipe({ metadata: { openApi: true, operationId: "createItem" } }).pipe(responseMeta(202)),
+      line.pipe({ metadata: { openApi: true, operationId: "createItem" } }).pipe(noContent(202)),
     );
     app.post({ path: "/items", contentTypes: ["text/plain"] }, (line) =>
-      line.pipe({ metadata: { openApi: false, operationId: "hidden" } }).pipe(responseMeta(204)),
+      line.pipe({ metadata: { openApi: false, operationId: "hidden" } }).pipe(noContent()),
     );
     app.get("/hidden", (line) => line.pipe({ metadata: { openApi: false, operationId: "createItem" } }));
     app.get("/no-id", (line) => line.pipe({ metadata: { openApi: true } }));
@@ -398,10 +401,10 @@ describe("Swagger", () => {
   it("reports disagreeing IDs on variants of one operation without discarding responses", () => {
     const app = router();
     app.post({ path: "/items", contentTypes: ["application/json"] }, (line) =>
-      line.pipe({ metadata: { openApi: true, operationId: "createItem" } }).pipe(responseMeta(201)),
+      line.pipe({ metadata: { openApi: true, operationId: "createItem" } }).pipe(noContent(201)),
     );
     app.post({ path: "/items", contentTypes: ["application/x-www-form-urlencoded"] }, (line) =>
-      line.pipe({ metadata: { openApi: true, operationId: "submitItem" } }).pipe(responseMeta(303)),
+      line.pipe({ metadata: { openApi: true, operationId: "submitItem" } }).pipe(noContent(303)),
     );
 
     const { document, warnings } = swagger(app, { info });
@@ -444,10 +447,10 @@ describe("Swagger", () => {
   it("does not merge IDs or responses for overlapping media on colliding projected paths", () => {
     const app = router();
     app.post({ path: "/files/:id", contentTypes: ["application/json"] }, (line) =>
-      line.pipe({ metadata: { openApi: true, operationId: "createFile" } }).pipe(responseMeta(201)),
+      line.pipe({ metadata: { openApi: true, operationId: "createFile" } }).pipe(noContent(201)),
     );
     app.post({ path: "/files/*id", contentTypes: ["Application/JSON; charset=utf-8"] }, (line) =>
-      line.pipe({ metadata: { openApi: true, operationId: "otherFile" } }).pipe(responseMeta(202)),
+      line.pipe({ metadata: { openApi: true, operationId: "otherFile" } }).pipe(noContent(202)),
     );
 
     const { document, warnings } = swagger(app, { info });
@@ -468,7 +471,7 @@ describe("Swagger", () => {
         .pipe({ metadata: { openApi: true } })
         .pipe(validateFile(z.file().mime(["image/png", "image/jpeg"])))
         .pipe(({ file }) => ({ type: file.type, size: file.size }))
-        .pipe(jsonResSend(response, 200)),
+        .pipe(jsonResponse(response).send()),
     );
     app.put({ path: "/avatar", contentTypes: ["application/json"] }, (line) =>
       line.pipe({ metadata: { openApi: true } }).pipe(validateBody(z.object({ imageUrl: z.string() }))),
@@ -606,7 +609,7 @@ describe("Swagger", () => {
     app.post("/references", (line) =>
       line
         .pipe(validateBody(z.object({ input: Input, shared: Shared })))
-        .pipe(jsonResponseMeta(z.object({ output: Output, shared: Shared }), 200))
+        .pipe(jsonResponse(z.object({ output: Output, shared: Shared })))
         .pipe({ metadata: { openApi: true } }),
     );
 
@@ -837,7 +840,7 @@ it("documents and returns a 404 only for a nullish lookup result", async () => {
 
   for (const { path, lookup } of cases) {
     api.get(path, (line) =>
-      line.pipe(() => lookup).pipe(throwIfNotFound()).pipe(jsonResSend(resultSchema, 200)),
+      line.pipe(() => lookup).pipe(throwIfNotFound()).pipe(jsonResponse(resultSchema).send()),
     );
   }
 

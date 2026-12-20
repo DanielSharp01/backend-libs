@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { isPipelineStop, selectInput, typeline } from "@danielsharp/typeline";
+import { isPipelineStop, typeline } from "@danielsharp/typeline";
 
 import { BadRequest } from "../src/http-error";
 import type { HttpResponse } from "../src/response";
 import type { HttpMetadata } from "../src/metadata";
-import { jsonResSend, jsonResponseMeta, resEnd, resRedirect, responseMeta } from "../src/respond";
+import { jsonResponse, noContent, redirectResponse } from "../src/respond";
 import type { HttpContext } from "../src/router";
 
 describe("HTTP response helpers", () => {
@@ -17,11 +17,11 @@ describe("HTTP response helpers", () => {
       return { length: value.value.length };
     });
     const response = mockResponse();
-    const sender = jsonResSend(schema, 201);
-
-    const requestContext = context(response.value);
-    const selectedSender = selectInput(async () => ({ length: 4 }), sender);
-    const sending = typeline<{}, {}, HttpContext, HttpMetadata>().pipe(selectedSender).push({}, requestContext);
+    const builder = jsonResponse(schema, 201);
+    const sender = builder.describe("Created").send((input: { length: number }) => ({ length: input.length }));
+    const sending = typeline<{ length: number }, { length: number }, HttpContext, HttpMetadata>()
+      .pipe(sender)
+      .push({ length: 4 }, context(response.value));
 
     await expect(sending).rejects.toSatisfy(isPipelineStop);
     expect(transforms).toBe(0);
@@ -32,10 +32,12 @@ describe("HTTP response helpers", () => {
       responses: [
         {
           status: 201,
+          description: "Created",
           content: { contentType: "application/json", schema },
         },
       ],
     });
+    expect(builder.metadata.responses[0]?.description).toBeUndefined();
   });
 
   it("finishes selection and serialization before changing the response", async () => {
@@ -43,12 +45,9 @@ describe("HTTP response helpers", () => {
     const selectionResponse = mockResponse();
     const failedSelection = typeline<{}, {}, HttpContext, HttpMetadata>()
       .pipe(
-        selectInput(
-          async () => {
-            throw selectionFailure;
-          },
-          jsonResSend(z.any(), 200),
-        ),
+        jsonResponse(z.any()).send(() => {
+          throw selectionFailure;
+        }),
       )
       .push({}, context(selectionResponse.value));
 
@@ -58,7 +57,7 @@ describe("HTTP response helpers", () => {
     const serializationResponse = mockResponse();
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
-    const failedSerialization = jsonResSend(z.any(), 200);
+    const failedSerialization = jsonResponse(z.any()).send();
 
     await expect(failedSerialization.mw(cyclic, context(serializationResponse.value))).rejects.toBeInstanceOf(
       TypeError,
@@ -68,7 +67,7 @@ describe("HTTP response helpers", () => {
 
   it("ends a response without content and records bodyless metadata", async () => {
     const response = mockResponse();
-    const end = resEnd(204);
+    const end = noContent().describe("Deleted").send();
 
     const requestContext = context(response.value);
     const ending = typeline<{}, {}, HttpContext, HttpMetadata>().pipe(end).push({}, requestContext);
@@ -77,20 +76,22 @@ describe("HTTP response helpers", () => {
     expect(response.status).toHaveBeenCalledWith(204);
     expect(response.header).not.toHaveBeenCalled();
     expect(response.send).toHaveBeenCalledWith();
-    expect(end.metadata).toEqual({ responses: [{ status: 204 }] });
+    expect(end.metadata).toEqual({ responses: [{ status: 204, description: "Deleted" }] });
   });
 
   it("redirects to a selected location and records bodyless metadata", async () => {
     const response = mockResponse();
-    const redirect = resRedirect(303);
+    const redirect = redirectResponse(303);
     const requestContext = context(response.value);
     const redirecting = typeline<{ destination: string }, { destination: string }, HttpContext, HttpMetadata>()
-      .pipe(selectInput((input) => input.destination, redirect))
+      .pipe(redirect.send((input) => input.destination))
       .push({ destination: "/complete" }, requestContext);
 
     await expect(redirecting).rejects.toSatisfy(isPipelineStop);
     expect(response.redirect).toHaveBeenCalledWith("/complete", 303);
-    expect(redirect.metadata).toEqual({ responses: [{ status: 303 }] });
+    expect(redirect.metadata).toEqual({
+      responses: [{ status: 303, headers: { Location: { required: true, schema: { type: "string", format: "uri-reference" } } } }],
+    });
   });
 
   it("follows same-origin locations as the browser would resolve them", async () => {
@@ -102,7 +103,7 @@ describe("HTTP response helpers", () => {
     ]) {
       const response = mockResponse();
       const redirecting = typeline<string, string, HttpContext, HttpMetadata>()
-        .pipe(resRedirect(302, { sameOrigin: true }))
+        .pipe(redirectResponse(302, { sameOrigin: true }).send())
         .push(location!, context(response.value));
 
       await expect(redirecting).rejects.toSatisfy(isPipelineStop);
@@ -121,7 +122,7 @@ describe("HTTP response helpers", () => {
     ]) {
       const response = mockResponse();
       const redirecting = typeline<string, string, HttpContext, HttpMetadata>()
-        .pipe(resRedirect(302, { sameOrigin: true }))
+        .pipe(redirectResponse(302, { sameOrigin: true }).send())
         .push(location, context(response.value));
 
       await expect(redirecting).rejects.toBeInstanceOf(BadRequest);
@@ -134,9 +135,9 @@ describe("HTTP response helpers", () => {
     const response = mockResponse();
     const redirect = typeline<{}, {}, HttpContext, HttpMetadata>()
       .pipe(
-        selectInput(async () => {
+        redirectResponse(302).send(() => {
           throw failure;
-        }, resRedirect(302)),
+        }),
       )
       .push({}, context(response.value));
 
@@ -144,41 +145,35 @@ describe("HTTP response helpers", () => {
     expectResponseUntouched(response);
   });
 
-  it("declares inherited JSON and bodyless responses without middleware", () => {
+  it("declares responses without sending or changing the pipe input", async () => {
     const schema = z.object({ error: z.string() });
+    const response = mockResponse();
+    const line = typeline<{ id: number }, { id: number }, HttpContext, HttpMetadata>()
+      .pipe(jsonResponse(schema, 422).describe("Rejected"))
+      .pipe(noContent(404))
+      .pipe(redirectResponse(303));
+    const input = { id: 1 };
 
-    expect(jsonResponseMeta(schema, "default")).toEqual({
-      metadata: {
-        responses: [
-          {
-            status: "default",
-            content: { contentType: "application/json", schema },
-          },
-        ],
-      },
-    });
-    expect(responseMeta(404)).toEqual({ metadata: { responses: [{ status: 404 }] } });
-    expect(responseMeta("default")).toEqual({ metadata: { responses: [{ status: "default" }] } });
+    await expect(line.push(input, context(response.value))).resolves.toBe(input);
+    expectResponseUntouched(response);
+    expect(line.metadata.slice(0, 2)).toEqual([
+      { responses: [{ status: 422, description: "Rejected", content: { contentType: "application/json", schema } }] },
+      { responses: [{ status: 404 }] },
+    ]);
   });
 
   it("rejects invalid and body-forbidden statuses when helpers are created", () => {
     const schema = z.string();
-    for (const status of [99, 100, 199, 600, 200.5, Number.NaN]) {
-      expect(() => jsonResSend(schema, status)).toThrow(TypeError);
-      expect(() => jsonResponseMeta(schema, status)).toThrow(TypeError);
-      expect(() => resEnd(status)).toThrow(TypeError);
-      expect(() => responseMeta(status)).toThrow(TypeError);
+    for (const status of [99, 100, 199, 600, 200.5, Number.NaN, "default" as never]) {
+      expect(() => jsonResponse(schema, status)).toThrow(TypeError);
+      expect(() => noContent(status)).toThrow(TypeError);
     }
     for (const status of [204, 205, 304]) {
-      expect(() => jsonResSend(schema, status)).toThrow(`HTTP status ${status} cannot include JSON response content.`);
-      expect(() => jsonResponseMeta(schema, status)).toThrow(
-        `HTTP status ${status} cannot include JSON response content.`,
-      );
-      expect(() => resEnd(status)).not.toThrow();
-      expect(() => responseMeta(status)).not.toThrow();
+      expect(() => jsonResponse(schema, status)).toThrow(`HTTP status ${status} cannot include JSON response content.`);
+      expect(() => noContent(status)).not.toThrow();
     }
     for (const status of [200, 300, 304, 305, 306, 309, 400]) {
-      expect(() => resRedirect(status as never)).toThrow("HTTP redirect status must be 301, 302, 303, 307, or 308.");
+      expect(() => redirectResponse(status as never)).toThrow("HTTP redirect status must be 301, 302, 303, 307, or 308.");
     }
   });
 });

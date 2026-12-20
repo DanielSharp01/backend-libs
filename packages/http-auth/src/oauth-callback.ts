@@ -2,7 +2,7 @@ import { OAuthDeniedError, OAuthError, type OAuthProvider } from "@danielsharp/a
 import type { Merge } from "@danielsharp/common";
 import {
   httpError,
-  resRedirect,
+  redirectResponse,
   swaggerErrors,
   validateQuery,
   type HttpContext,
@@ -53,7 +53,7 @@ export function oauthCallback<TIdentity, TInput extends { pkce: OAuthCallbackPkc
   onError,
 }: OAuthCallbackOptions<TIdentity>) {
   const query = validateQuery(callbackQuery);
-  const redirect = resRedirect(302);
+  const redirect = redirectResponse(302).send();
 
   return {
     metadata: {

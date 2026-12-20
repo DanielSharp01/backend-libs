@@ -1,4 +1,5 @@
 import { unique } from "@danielsharp/common";
+import type { ResponseObject } from "@scalar/openapi-types/3.1";
 import type { ZodFile, ZodType } from "zod";
 
 import type { HttpErrorMapping } from "./documented-error";
@@ -15,9 +16,10 @@ export interface HttpBodyMetadata {
 }
 
 export interface HttpResponseMetadata {
-  status: number | "default";
+  status: number;
   description?: string;
   errorMapping?: HttpErrorMapping;
+  headers?: ResponseObject["headers"];
   content?: {
     contentType: "application/json";
     schema: ZodType<any, any>;

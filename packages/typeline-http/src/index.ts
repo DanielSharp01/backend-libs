@@ -95,8 +95,8 @@ export type {
 export { flashCookie } from "./flash-cookie";
 export type { FlashCookieOptions } from "./flash-cookie";
 
-export { jsonResSend, jsonResponseMeta, resEnd, resRedirect, responseMeta } from "./respond";
-export type { ResRedirectOptions } from "./respond";
+export { jsonResponse, noContent, redirectResponse } from "./respond";
+export type { RedirectResponseOptions } from "./respond";
 
 export { swagger } from "./swagger";
 export type { OpenApiDocument, SwaggerBuildResult, SwaggerOptions, SwaggerWarning } from "./swagger";

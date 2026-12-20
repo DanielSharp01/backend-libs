@@ -1,67 +1,106 @@
-import type { Awaitable } from "@danielsharp/common";
 import { stop } from "@danielsharp/typeline";
 import type { output, ZodType } from "zod";
 
 import { BadRequest } from "./http-error";
-import type { HttpMetadata } from "./metadata";
+import type { HttpMetadata, HttpResponseMetadata } from "./metadata";
 import { assertRedirectStatus, type HttpRedirectStatus } from "./response";
 import type { HttpContext } from "./router";
 
 type ResponseMetadata = Required<Pick<HttpMetadata, "responses">>;
-type ResponseStatus = number | "default";
 
-export function jsonResSend<TSchema extends ZodType>(schema: TSchema, statusCode: number) {
-  assertFinalResponseStatus(statusCode);
-  assertJsonResponseStatus(statusCode);
-  return {
-    metadata: jsonResponseMetadata(schema, statusCode),
-    async mw(input: output<TSchema>, context: HttpContext) {
-      const serialized = JSON.stringify(input);
-      if (serialized === undefined) throw new TypeError("JSON response output could not be serialized.");
-      context.res.status(statusCode).header("content-type", "application/json; charset=utf-8").send(serialized);
-      return stop();
-    },
-  };
+interface ResponseStep<TInput> {
+  readonly metadata: ResponseMetadata;
+  mw(input: TInput, context: HttpContext): Promise<never>;
 }
 
-export function jsonResponseMeta(schema: ZodType, status: ResponseStatus): { readonly metadata: ResponseMetadata } {
-  if (status !== "default") {
-    assertFinalResponseStatus(status);
-    assertJsonResponseStatus(status);
-  }
-  return { metadata: jsonResponseMetadata(schema, status) };
+interface ResponseBuilder<TBody> {
+  readonly metadata: ResponseMetadata;
+  describe(description: string): ResponseBuilder<TBody>;
+  send(): ResponseStep<TBody>;
+  send<TInput>(selector: (input: TInput) => TBody): ResponseStep<TInput>;
 }
 
-export function resEnd(statusCode: number) {
-  assertFinalResponseStatus(statusCode);
-  return {
-    metadata: responseMetadata(statusCode),
-    async mw(_input: unknown, context: HttpContext) {
-      context.res.status(statusCode).send();
-      return stop();
-    },
-  };
+interface NoContentBuilder {
+  readonly metadata: ResponseMetadata;
+  describe(description: string): NoContentBuilder;
+  send(): ResponseStep<unknown>;
 }
 
-export interface ResRedirectOptions {
+export function jsonResponse<TSchema extends ZodType>(schema: TSchema, status = 200): ResponseBuilder<output<TSchema>> {
+  assertFinalResponseStatus(status);
+  assertJsonResponseStatus(status);
+  const response: HttpResponseMetadata = { status, content: { contentType: "application/json", schema } };
+  return responseBuilder(response, (body, { res }) => {
+    const serialized = JSON.stringify(body);
+    if (serialized === undefined) throw new TypeError("JSON response output could not be serialized.");
+    res.status(status).header("content-type", "application/json; charset=utf-8").send(serialized);
+  });
+}
+
+export function noContent(status = 204): NoContentBuilder {
+  assertFinalResponseStatus(status);
+  return noContentBuilder(status);
+}
+
+export interface RedirectResponseOptions {
   /** Only follow locations on this origin; anything else is a 400. Absolute URLs are refused even when they name this host. */
   sameOrigin?: boolean;
 }
 
-export function resRedirect(statusCode: HttpRedirectStatus, { sameOrigin = false }: ResRedirectOptions = {}) {
-  assertRedirectStatus(statusCode);
-  return {
-    metadata: responseMetadata(statusCode),
-    async mw(input: string, context: HttpContext) {
-      context.res.redirect(sameOrigin ? sameOriginLocation(input) : input, statusCode);
-      return stop();
+export function redirectResponse(
+  status: HttpRedirectStatus,
+  { sameOrigin = false }: RedirectResponseOptions = {},
+): ResponseBuilder<string> {
+  assertRedirectStatus(status);
+  return responseBuilder<string>(
+    {
+      status,
+      headers: { Location: { required: true, schema: { type: "string", format: "uri-reference" } } },
     },
-  };
+    (location, { res }) => res.redirect(sameOrigin ? sameOriginLocation(location) : location, status),
+  );
 }
 
-export function responseMeta(status: ResponseStatus): { readonly metadata: ResponseMetadata } {
-  if (status !== "default") assertFinalResponseStatus(status);
-  return { metadata: responseMetadata(status) };
+function responseBuilder<TBody>(
+  response: HttpResponseMetadata,
+  write: (body: TBody, context: HttpContext) => void,
+): ResponseBuilder<TBody> {
+  const metadata = { responses: [response] };
+
+  async function mw(body: TBody, context: HttpContext): Promise<never> {
+    write(body, context);
+    return stop();
+  }
+
+  function send(): ResponseStep<TBody>;
+  function send<TInput>(selector: (input: TInput) => TBody): ResponseStep<TInput>;
+  function send<TInput>(selector?: (input: TInput) => TBody): ResponseStep<TBody> | ResponseStep<TInput> {
+    if (selector === undefined) return { metadata, mw };
+    return {
+      metadata,
+      async mw(input: TInput, context: HttpContext) {
+        write(selector(input), context);
+        return stop();
+      },
+    };
+  }
+
+  return { metadata, describe: (description) => responseBuilder({ ...response, description }, write), send };
+}
+
+function noContentBuilder(status: number, description?: string): NoContentBuilder {
+  const metadata = { responses: [{ status, ...(description === undefined ? {} : { description }) }] };
+  return {
+    metadata,
+    describe: (next) => noContentBuilder(status, next),
+    send: () => ({
+      metadata,
+      async mw(_input, { res }) {
+        res.status(status).send();
+        return stop();
+      },
+    }),
+  };
 }
 
 const PLACEHOLDER_ORIGIN = "http://same-origin.invalid";
@@ -77,21 +116,6 @@ function sameOriginLocation(location: string): string {
   }
   if (url.origin !== PLACEHOLDER_ORIGIN) throw new BadRequest({ redirect: "not same-origin" });
   return url.pathname + url.search + url.hash;
-}
-
-function jsonResponseMetadata(schema: ZodType, status: ResponseStatus): ResponseMetadata {
-  return {
-    responses: [
-      {
-        status,
-        content: { contentType: "application/json", schema },
-      },
-    ],
-  };
-}
-
-function responseMetadata(status: ResponseStatus): ResponseMetadata {
-  return { responses: [{ status }] };
 }
 
 function assertFinalResponseStatus(status: number): void {

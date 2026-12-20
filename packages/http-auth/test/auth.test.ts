@@ -1,5 +1,5 @@
 import { OAuthError, SessionInvalidError, type OAuthProvider } from "@danielsharp/auth";
-import { defaultErrorHandler, resEnd, router, swagger, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
+import { defaultErrorHandler, noContent, router, swagger, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
 import { describe, expect, it, vi } from "vitest";
 
 import { authentication, AuthenticationRequired, authErrors, bearerTokenScheme, cookieScheme, oauthCallback } from "../src";
@@ -81,9 +81,9 @@ it("documents and returns the failures of each auth mode", async () => {
     },
   } satisfies OAuthProvider<unknown>;
   const callbackOptions = { provider, redirectUri: "https://example.test/callback" };
-  api.get("/required", (line) => line.pipe(bearer.required()).pipe(resEnd(204)));
-  api.get("/optional", (line) => line.pipe(bearer.optional()).pipe(resEnd(204)));
-  api.get("/cookies", (line) => line.pipe(cookie.optional()).pipe(resEnd(204)));
+  api.get("/required", (line) => line.pipe(bearer.required()).pipe(noContent().send()));
+  api.get("/optional", (line) => line.pipe(bearer.optional()).pipe(noContent().describe("Session checked").send()));
+  api.get("/cookies", (line) => line.pipe(cookie.optional()).pipe(noContent().send()));
   api.get("/callback", (line) =>
     line.pipe(() => ({ pkce: { codeVerifier: "verifier" } })).pipe(oauthCallback(callbackOptions)),
   );
@@ -120,6 +120,8 @@ it("documents and returns the failures of each auth mode", async () => {
     } },
   });
   expect(Object.keys(document.paths?.["/redirect"]?.get?.responses ?? {})).toEqual(["302", "400"]);
+  expect(documentedResponse("/redirect", 302)).toHaveProperty("headers.Location.schema.format", "uri-reference");
+  expect(documentedResponse("/optional", 204)).toEqual({ description: "Session checked" });
 
   app.compile();
   const server = await app.mount({ port: 0, hostname: "127.0.0.1" });
