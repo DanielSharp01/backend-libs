@@ -1,8 +1,30 @@
 import { TypelineError } from "@danielsharp/typeline";
+import type { ZodError } from "zod";
 
+import { JSON_CONTENT_TYPE, type MULTIPART_CONTENT_TYPE } from "./content-type";
 import type { HttpRouteUnmatchedResolution } from "./request";
 
 export type HttpValidationSource = "body" | "headers" | "cookies" | "query" | "params";
+
+interface RequestIssue {
+  path: (string | number)[];
+  code: string;
+}
+
+export abstract class InvalidRequestFailure<TCode extends string = string> extends TypelineError<TCode> {
+  constructor(
+    message: string,
+    code: TCode,
+    readonly source: HttpValidationSource,
+    readonly issues: RequestIssue[],
+  ) {
+    super(message, code);
+  }
+
+  static is(error: unknown): error is InvalidRequestFailure {
+    return HttpValidationError.is(error) || BodyFormatError.is(error) || HeaderFormatError.is(error);
+  }
+}
 
 export class BodySizeError extends TypelineError<typeof BodySizeError.code> {
   static readonly code = "HTTP_BODY_SIZE_EXCEEDED";
@@ -30,14 +52,16 @@ export class BodyStreamError extends TypelineError<typeof BodyStreamError.code> 
   }
 }
 
-export class BodyFormatError extends TypelineError<typeof BodyFormatError.code> {
+export class BodyFormatError extends InvalidRequestFailure<typeof BodyFormatError.code> {
   static readonly code = "HTTP_BODY_FORMAT_INVALID";
 
   constructor(
-    readonly contentType: string,
+    readonly contentType: typeof JSON_CONTENT_TYPE | typeof MULTIPART_CONTENT_TYPE,
     readonly cause: unknown,
   ) {
-    super(`The HTTP request body is not valid ${contentType}.`, BodyFormatError.code);
+    super(`The HTTP request body is not valid ${contentType}.`, BodyFormatError.code, "body", [
+      { path: [], code: contentType === JSON_CONTENT_TYPE ? "invalid_json" : "invalid_multipart" },
+    ]);
     this.name = "BodyFormatError";
   }
 
@@ -46,14 +70,21 @@ export class BodyFormatError extends TypelineError<typeof BodyFormatError.code> 
   }
 }
 
-export class HeaderFormatError extends TypelineError<typeof HeaderFormatError.code> {
+export class HeaderFormatError extends InvalidRequestFailure<typeof HeaderFormatError.code> {
   static readonly code = "HTTP_HEADER_FORMAT_INVALID";
 
   constructor(
     readonly headerName: string,
     readonly cause: unknown,
   ) {
-    super(`The ${headerName} HTTP request header is malformed.`, HeaderFormatError.code);
+    super(
+      `The ${headerName} HTTP request header is malformed.`,
+      HeaderFormatError.code,
+      headerName === "cookie" ? "cookies" : "headers",
+      headerName === "cookie"
+        ? [{ path: [], code: "invalid_cookie" }]
+        : [{ path: [headerName], code: "invalid_header" }],
+    );
     this.name = "HeaderFormatError";
   }
 
@@ -235,14 +266,19 @@ export class AmbiguousRouteError extends TypelineError<typeof AmbiguousRouteErro
   }
 }
 
-export class HttpValidationError extends TypelineError<typeof HttpValidationError.code> {
+export class HttpValidationError extends InvalidRequestFailure<typeof HttpValidationError.code> {
   static readonly code = "HTTP_VALIDATION_FAILED";
 
-  constructor(
-    readonly source: HttpValidationSource,
-    readonly cause: unknown,
-  ) {
-    super(`HTTP ${source} validation failed.`, HttpValidationError.code);
+  constructor(source: HttpValidationSource, readonly cause: ZodError) {
+    super(
+      `HTTP ${source} validation failed.`,
+      HttpValidationError.code,
+      source,
+      cause.issues.map(({ path, code }) => ({
+        path: path.map((segment) => typeof segment === "symbol" ? String(segment) : segment),
+        code,
+      })),
+    );
     this.name = "HttpValidationError";
   }
 

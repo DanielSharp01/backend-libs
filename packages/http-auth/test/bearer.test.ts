@@ -7,7 +7,7 @@ describe("bearerTokenScheme", () => {
   it("is bearer security metadata and reads the Authorization header", async () => {
     const scheme = bearerTokenScheme("accessToken", { bearerFormat: "JWT", description: "Access token" });
 
-    expect(scheme.metadata).toEqual({
+    expect(scheme.metadata).toMatchObject({
       securitySchemes: {
         accessToken: { scheme: "bearer", bearerFormat: "JWT", description: "Access token" },
       },

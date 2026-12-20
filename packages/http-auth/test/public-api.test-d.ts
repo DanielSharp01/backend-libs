@@ -1,12 +1,12 @@
 import { expectTypeOf } from "vitest";
 
 import type { OAuthProvider } from "@danielsharp/auth";
-import { flashCookie, router, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
+import { flashCookie, router, type HttpContext, type HttpErrorMapping, type HttpMetadata } from "@danielsharp/typeline-http";
 import { z } from "zod";
 
 import {
   authentication,
-  authErrorMapper,
+  authErrors,
   AuthenticationRequired,
   bearerTokenScheme,
   cookieScheme,
@@ -78,7 +78,7 @@ expectTypeOf(cookie.set({ sessionId: "session-id", expiresAt: new Date() }, cont
 expectTypeOf(cookie.clear(context)).toEqualTypeOf<void>();
 expectTypeOf(cookie.metadata).toMatchTypeOf<HttpMetadata>();
 expectTypeOf(bearer.metadata).toMatchTypeOf<HttpMetadata>();
-expectTypeOf(authErrorMapper).returns.toEqualTypeOf<import("@danielsharp/typeline-http").HttpError | undefined>();
+expectTypeOf(authErrors).toMatchTypeOf<readonly HttpErrorMapping[]>();
 expectTypeOf(AuthenticationRequired.is).toBeFunction();
 expectTypeOf(MalformedBearerHeader.is).toBeFunction();
 

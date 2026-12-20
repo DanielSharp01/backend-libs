@@ -165,7 +165,7 @@ describe("HTTP metadata", () => {
 
     app.post("/items", (line) => line.pipe(validateBody(schema)));
 
-    expect(app.lines[0]?.metadata).toEqual([
+    expect(app.lines[0]?.metadata).toMatchObject([
       { route: { method: "POST", path: "/items" } },
       { body: { contentType: "application/json", schema } },
     ]);

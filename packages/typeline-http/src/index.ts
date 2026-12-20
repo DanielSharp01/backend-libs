@@ -67,7 +67,7 @@ export type { HttpError, HttpErrorDetails } from "./http-error";
 export { httpError, swaggerErrors } from "./documented-error";
 export type { DocumentedHttpError, HttpErrorMapping } from "./documented-error";
 
-export type { HttpBodyMetadata, HttpMetadata, HttpRouteMetadata } from "./metadata";
+export type { HttpBodyMetadata, HttpMetadata, HttpResponseMetadata, HttpRouteMetadata } from "./metadata";
 
 export { setRequestDefaults } from "./request";
 export type {

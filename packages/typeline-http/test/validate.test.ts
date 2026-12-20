@@ -48,9 +48,8 @@ describe("HTTP validators", () => {
     const input = requestContext("POST", "/users", "plain text", "text/plain");
 
     await expect(validateBody(z.object({ count: z.number() })).mw({}, input)).rejects.toMatchObject({
-      code: BodyFormatError.code,
-      contentType: "application/json",
-      cause: expect.any(TypeError),
+      statusCode: 415,
+      details: { allowedContentTypes: ["application/json"] },
     });
     expect(input.req.body).toBeUndefined();
     expect(input.req.raw.readableEnded).toBe(false);
@@ -143,9 +142,8 @@ describe("HTTP validators", () => {
     const input = requestContext("POST", "/users", "name=Daniel", "application/json");
 
     await expect(validateUrlEncoded(z.object({ name: z.string() })).mw({}, input)).rejects.toMatchObject({
-      code: BodyFormatError.code,
-      contentType: "application/x-www-form-urlencoded",
-      cause: expect.any(TypeError),
+      statusCode: 415,
+      details: { allowedContentTypes: ["application/x-www-form-urlencoded"] },
     });
     expect(input.req.body).toBeUndefined();
     expect(input.req.raw.readableEnded).toBe(false);
@@ -212,9 +210,8 @@ describe("HTTP validators", () => {
     const input = requestContext("POST", "/upload", "title=wrong", "application/x-www-form-urlencoded");
 
     await expect(validateMultipart(z.object({ title: z.string() })).mw({}, input)).rejects.toMatchObject({
-      code: BodyFormatError.code,
-      contentType: "multipart/form-data",
-      cause: expect.any(TypeError),
+      statusCode: 415,
+      details: { allowedContentTypes: ["multipart/form-data"] },
     });
     expect(input.req.body).toBeUndefined();
     expect(input.req.raw.readableEnded).toBe(false);

@@ -1,4 +1,5 @@
-import type { HttpContext, HttpMetadata } from "@danielsharp/typeline-http";
+import { httpError, swaggerErrors, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
+import { z } from "zod";
 
 export interface BearerTokenSchemeOptions {
   bearerFormat?: string;
@@ -27,8 +28,19 @@ export class MalformedBearerHeader extends Error {
   }
 }
 
+export const malformedBearerHeader = httpError(MalformedBearerHeader, {
+  status: 400,
+  key: "malformed-bearer-header",
+  description: "The Authorization header must contain one Bearer token",
+  fields: z.object({ header: z.literal("authorization") }),
+  toFields: () => ({ header: "authorization" } as const),
+});
+
+const bearerErrors = swaggerErrors([malformedBearerHeader]).metadata;
+
 export function bearerTokenScheme(schemeName: string, { bearerFormat, description }: BearerTokenSchemeOptions = {}) {
   const metadata = {
+    ...bearerErrors,
     securitySchemes: {
       [schemeName]: {
         scheme: "bearer",

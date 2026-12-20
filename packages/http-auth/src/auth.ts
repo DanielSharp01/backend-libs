@@ -1,14 +1,6 @@
-import { OAuthDeniedError, OAuthError, SessionInvalidError } from "@danielsharp/auth";
+import { SessionInvalidError } from "@danielsharp/auth";
 import type { Awaitable, Merge } from "@danielsharp/common";
-import {
-  BadRequest,
-  Unauthorized,
-  type HttpContext,
-  type HttpError,
-  type HttpMetadata,
-} from "@danielsharp/typeline-http";
-
-import { MalformedBearerHeader } from "./bearer";
+import { httpError, swaggerErrors, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
 
 const AUTHENTICATION_REQUIRED = Symbol.for("@danielsharp/http-auth/authentication-required");
 
@@ -31,6 +23,21 @@ export class AuthenticationRequired extends Error {
     );
   }
 }
+
+export const authenticationRequired = httpError(AuthenticationRequired, {
+  status: 401,
+  key: "authentication-required",
+  description: "Authentication credentials are required",
+});
+
+export const invalidSession = httpError(SessionInvalidError, {
+  status: 401,
+  key: "invalid-session",
+  description: "The supplied session is invalid",
+});
+
+const optionalErrors = swaggerErrors([invalidSession]).metadata.responses;
+const requiredErrors = swaggerErrors([authenticationRequired, invalidSession]).metadata.responses;
 
 export function authentication<TAuth>({
   scheme,
@@ -56,7 +63,11 @@ export function authentication<TAuth>({
   return {
     optional<TInput extends object>() {
       return {
-        metadata: { ...scheme.metadata, optionalSecurity: true } satisfies HttpMetadata,
+        metadata: {
+          ...scheme.metadata,
+          optionalSecurity: true,
+          responses: [...(scheme.metadata.responses ?? []), ...optionalErrors],
+        } satisfies HttpMetadata,
         async mw(input: TInput, context: HttpContext): Promise<Merge<TInput, { auth: TAuth | undefined }>> {
           const sessionId = await scheme.read(context);
           const verified = sessionId === undefined ? undefined : await sessionProvider.verify(sessionId);
@@ -66,7 +77,11 @@ export function authentication<TAuth>({
     },
     required<TInput extends object>() {
       return {
-        metadata: { ...scheme.metadata, optionalSecurity: false } satisfies HttpMetadata,
+        metadata: {
+          ...scheme.metadata,
+          optionalSecurity: false,
+          responses: [...(scheme.metadata.responses ?? []), ...requiredErrors],
+        } satisfies HttpMetadata,
         async mw(input: TInput, context: HttpContext): Promise<Merge<TInput, { auth: TAuth }>> {
           const sessionId = await scheme.read(context);
           if (sessionId === undefined) throw new AuthenticationRequired();
@@ -75,17 +90,4 @@ export function authentication<TAuth>({
       };
     },
   };
-}
-
-export function authErrorMapper(error: unknown): HttpError | undefined {
-  if (MalformedBearerHeader.is(error)) return new BadRequest({ header: "authorization" });
-  if (
-    AuthenticationRequired.is(error) ||
-    SessionInvalidError.is(error) ||
-    OAuthError.is(error) ||
-    OAuthDeniedError.is(error)
-  ) {
-    return new Unauthorized();
-  }
-  return undefined;
 }

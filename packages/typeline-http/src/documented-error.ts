@@ -66,7 +66,9 @@ export function httpError<T extends Error, TFields extends ZodObject>(
   };
 }
 
-export function swaggerErrors(errors: readonly (DocumentedHttpError | HttpErrorMapping)[]): { metadata: HttpMetadata } {
+export function swaggerErrors(
+  errors: readonly (DocumentedHttpError | HttpErrorMapping)[],
+): { metadata: Required<Pick<HttpMetadata, "responses">> } {
   return {
     metadata: {
       responses: errors.map((error) => {

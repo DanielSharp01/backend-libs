@@ -8,6 +8,7 @@ import { zodReferences } from "@danielsharp/zod";
 import { httpError, swaggerErrors } from "../src/documented-error";
 import { NotFound } from "../src/http-error";
 import type { HttpMetadata } from "../src/metadata";
+import { setRequestDefaults } from "../src/request";
 import { jsonResponseMeta, responseMeta } from "../src/respond";
 import { defaultErrorHandler, router } from "../src/router";
 import { swagger } from "../src/swagger";
@@ -404,6 +405,7 @@ describe("Swagger", () => {
       "200": { description: "OK" },
       "204": { description: "No Content" },
       "222": { description: "Response" },
+      "400": expect.objectContaining({ description: "The request could not be parsed or failed validation" }),
     });
     expect(result.warnings.map((warning) => warning.code)).toEqual([
       "unsupported-content-type",
@@ -453,6 +455,83 @@ describe("Swagger", () => {
     ]);
     await expectOpenApiDocument(result.document);
   });
+});
+
+it("documents only the validator's 400 while preserving runtime 413 and 415", async () => {
+  const app = router();
+  app.use({ metadata: { openApi: true } }).post("/items", (line) =>
+    line
+      .pipe(setRequestDefaults({ bodySize: 64 }))
+      .pipe(validateBody(z.object({
+        secret: z.string().refine(() => false, { error: ({ input }) => `Invalid value: ${input}` }),
+        count: z.number(),
+      }))),
+  );
+  app.get("/cookies", (line) =>
+    line.pipe({ metadata: { openApi: true } }).pipe(validateCookies(z.object({ session: z.string() }))),
+  );
+  app.post("/multipart", (line) =>
+    line.pipe({ metadata: { openApi: true } }).pipe(validateMultipart(z.object({ title: z.string() }))),
+  );
+
+  const { document, warnings } = swagger(app, { info });
+  expect(warnings).toEqual([]);
+  const responses = document.paths?.["/items"]?.post?.responses;
+  expect(Object.keys(responses ?? {})).toEqual(["400"]);
+  const response = responses?.["400"];
+  const schema = response && "content" in response ? response.content?.["application/json"]?.schema : undefined;
+  if (typeof schema !== "object" || schema === null) throw new Error("Expected an inline response schema");
+  await expectOpenApiDocument(document);
+
+  const uri = "https://typeline-http.test/schemas/invalid-request";
+  registerSchema(JSON.parse(JSON.stringify({
+    $schema: "https://spec.openapis.org/oas/3.1/dialect/base",
+    $id: uri,
+    ...schema,
+  })));
+  try {
+    app.compile();
+    const server = await app.mount({ port: 0, hostname: "127.0.0.1" });
+    try {
+      const address = server.address();
+      if (typeof address !== "object" || address === null) throw new Error("Expected a TCP server address");
+      const base = `http://127.0.0.1:${address.port}`;
+      const json = (body: string, contentType = "application/json") =>
+        fetch(`${base}/items`, { method: "POST", body, headers: { "content-type": contentType } });
+      const invalidRequests = [
+        [() => json('{"secret":"never echo this","count":"wrong"}'), "body", [
+          { path: ["secret"], code: "custom" },
+          { path: ["count"], code: "invalid_type" },
+        ]],
+        [() => json('{"secret":'), "body", [{ path: [], code: "invalid_json" }]],
+        [() => fetch(`${base}/cookies`, { headers: { cookie: "malformed" } }), "cookies", [{ path: [], code: "invalid_cookie" }]],
+        [() => fetch(`${base}/multipart`, {
+          method: "POST",
+          headers: { "content-type": "multipart/form-data; boundary=example" },
+          body: "--example\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nmissing end",
+        }), "body", [{ path: [], code: "invalid_multipart" }]],
+      ] as const;
+      for (const [send, source, issues] of invalidRequests) {
+        const result = await send();
+        const body = z.record(z.string(), z.json()).parse(await result.json());
+        expect(result.status).toBe(400);
+        expect(body).toEqual({ error: "BadRequest", statusCode: 400, key: "invalid-request", source, issues });
+        expect((await validate(uri, body)).valid).toBe(true);
+      }
+
+      const tooLarge = await json("x".repeat(65));
+      expect(tooLarge.status).toBe(413);
+      expect(await tooLarge.json()).toMatchObject({ maximumBodySize: 64 });
+
+      const wrongType = await json("not json", "text/plain");
+      expect(wrongType.status).toBe(415);
+      expect(await wrongType.json()).toMatchObject({ allowedContentTypes: ["application/json"] });
+    } finally {
+      await server[Symbol.asyncDispose]();
+    }
+  } finally {
+    unregisterSchema(uri);
+  }
 });
 
 describe("documented HTTP errors", () => {

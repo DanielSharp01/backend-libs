@@ -1,6 +1,13 @@
 import { OAuthDeniedError, OAuthError, type OAuthProvider } from "@danielsharp/auth";
 import type { Merge } from "@danielsharp/common";
-import { resRedirect, validateQuery, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
+import {
+  httpError,
+  resRedirect,
+  swaggerErrors,
+  validateQuery,
+  type HttpContext,
+  type HttpMetadata,
+} from "@danielsharp/typeline-http";
 import { z } from "zod";
 
 /** What the authorize step kept for the callback, usually in a flash cookie. */
@@ -22,6 +29,20 @@ const callbackQuery = z.union([
   z.object({ error: z.string(), error_description: z.string().optional() }),
 ]);
 
+export const oauthDenied = httpError(OAuthDeniedError, {
+  status: 401,
+  key: "oauth-denied",
+  description: "The provider denied authorization",
+});
+
+export const oauthFailed = httpError(OAuthError, {
+  status: 401,
+  key: "oauth-error",
+  description: "The OAuth callback could not be completed",
+});
+
+const oauthErrors = swaggerErrors([oauthDenied, oauthFailed]).metadata.responses;
+
 /**
  * Turns the provider's redirect back into an identity. Reads the PKCE verifier and nonce from
  * `input.pkce`, and adds `identity` and the `state` given to the authorization URL.
@@ -35,7 +56,10 @@ export function oauthCallback<TIdentity, TInput extends { pkce: OAuthCallbackPkc
   const redirect = resRedirect(302);
 
   return {
-    metadata: (onError ? { ...query.metadata, ...redirect.metadata } : query.metadata) satisfies HttpMetadata,
+    metadata: {
+      ...query.metadata,
+      responses: [...query.metadata.responses, ...(onError ? redirect.metadata.responses : oauthErrors)],
+    } satisfies HttpMetadata,
     async mw(input: TInput, context: HttpContext): Promise<Merge<TInput, { identity: TIdentity; state: string }>> {
       const { query: callback } = await query.mw({}, context);
       try {

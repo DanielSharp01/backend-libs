@@ -10,14 +10,19 @@ import {
   requestContentType,
   URL_ENCODED_CONTENT_TYPE,
 } from "./content-type";
+import { swaggerErrors } from "./documented-error";
 import { BodyFormatError, HttpValidationError, type HttpValidationSource } from "./errors";
+import { UnsupportedMediaType } from "./http-error";
 import type { HttpMetadata } from "./metadata";
 import { parseMultipartBody } from "./multipart";
 import { searchParamsToObject, type HttpRequest } from "./request";
+import { invalidRequest } from "./request-errors";
 import type { HttpContext } from "./router";
 
 type ObjectOutput = Record<string, unknown>;
 type ObjectSchema = ZodType<ObjectOutput, any>;
+
+const { metadata: invalidRequestMetadata } = swaggerErrors([invalidRequest]);
 
 type ExistingObject<T, TKey> = TKey extends keyof T ? (T[TKey] extends object ? T[TKey] : {}) : {};
 
@@ -32,7 +37,7 @@ export interface HttpValidator<
   TSchema extends ObjectSchema,
   TContext extends HttpContext = HttpContext,
 > {
-  readonly metadata: Pick<HttpMetadata, TKey>;
+  readonly metadata: Pick<HttpMetadata, TKey> & typeof invalidRequestMetadata;
   mw(input: TInput, context: TContext): Promise<ValidatedInput<TInput, TKey, output<TSchema>>>;
 }
 
@@ -65,7 +70,7 @@ export function validateBody<TInput extends object, TSchema extends ZodType<any,
 
       return { ...input, body: parsedBody };
     },
-    metadata: { body: { contentType: JSON_CONTENT_TYPE, schema } },
+    metadata: { ...invalidRequestMetadata, body: { contentType: JSON_CONTENT_TYPE, schema } },
   };
 }
 
@@ -91,7 +96,7 @@ export function validateUrlEncoded<TInput extends object, TSchema extends Object
         { body: Merge<ExistingObject<TInput, "body">, output<TSchema>> }
       >;
     },
-    metadata: { body: { contentType: URL_ENCODED_CONTENT_TYPE, schema } },
+    metadata: { ...invalidRequestMetadata, body: { contentType: URL_ENCODED_CONTENT_TYPE, schema } },
   };
 }
 
@@ -123,7 +128,7 @@ export function validateMultipart<TInput extends object, TSchema extends ObjectS
         { body: Merge<ExistingObject<TInput, "body">, output<TSchema>> }
       >;
     },
-    metadata: { body: { contentType: MULTIPART_CONTENT_TYPE, schema } },
+    metadata: { ...invalidRequestMetadata, body: { contentType: MULTIPART_CONTENT_TYPE, schema } },
   };
 }
 
@@ -136,7 +141,7 @@ export function validateFile<TInput extends object, TSchema extends ZodFile, TCo
       const file = new File([new Uint8Array(body)], "", { type: requestContentType(context.req.headers) });
       return { ...input, file: validatedParse("body", schema, file) } as Merge<TInput, { file: output<TSchema> }>;
     },
-    metadata: { file: schema },
+    metadata: { ...invalidRequestMetadata, file: schema },
   };
 }
 
@@ -158,7 +163,7 @@ export function validateHeaders<TInput extends object, TSchema extends ObjectSch
         { headers: Merge<ExistingObject<TInput, "headers">, output<TSchema>> }
       >;
     },
-    metadata: { headers: schema },
+    metadata: { ...invalidRequestMetadata, headers: schema },
   };
 }
 
@@ -185,7 +190,7 @@ export function validateCookies<TInput extends object, TSchema extends ObjectSch
         { cookies: Merge<ExistingObject<TInput, "cookies">, output<TSchema>> }
       >;
     },
-    metadata: { cookies: schema },
+    metadata: { ...invalidRequestMetadata, cookies: schema },
   };
 }
 
@@ -207,7 +212,7 @@ export function validateQuery<TInput extends object, TSchema extends ObjectSchem
         { query: Merge<ExistingObject<TInput, "query">, output<TSchema>> }
       >;
     },
-    metadata: { query: schema },
+    metadata: { ...invalidRequestMetadata, query: schema },
   };
 }
 
@@ -229,7 +234,7 @@ export function validateParams<TInput extends object, TSchema extends ObjectSche
         { params: Merge<ExistingObject<TInput, "params">, output<TSchema>> }
       >;
     },
-    metadata: { params: schema },
+    metadata: { ...invalidRequestMetadata, params: schema },
   };
 }
 
@@ -243,6 +248,6 @@ function validatedParse(source: HttpValidationSource, schema: ZodType<any, any>,
 
 function assertRequestContentType(request: HttpRequest, expected: string): void {
   if (requestContentType(request.headers) !== expected) {
-    throw new BodyFormatError(expected, new TypeError(`Request body must use ${expected}.`));
+    throw new UnsupportedMediaType({ allowedContentTypes: [expected] });
   }
 }

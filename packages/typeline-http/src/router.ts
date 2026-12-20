@@ -25,11 +25,8 @@ import {
 
 import type { HttpErrorMapping } from "./documented-error";
 import {
-  BodyFormatError,
   BodySizeError,
   FileNotFoundError,
-  HeaderFormatError,
-  HttpValidationError,
   type HttpValidationSource,
   MalformedPathEncodingError,
   RouteNotMatchedError,
@@ -48,6 +45,7 @@ import {
 } from "./http-error";
 import type { HttpMetadata } from "./metadata";
 import { httpRequest, type HttpRequest } from "./request";
+import { invalidRequest } from "./request-errors";
 import { httpResponse, type HttpResponse } from "./response";
 import { httpRouteResolver } from "./resolver";
 
@@ -283,23 +281,14 @@ function builtInRequestError(error: unknown): HttpError | undefined {
   if (FileNotFoundError.is(error)) {
     return new NotFound();
   }
-  if (HttpValidationError.is(error)) {
-    return new BadRequest({ source: error.source });
-  }
-  if (BodyFormatError.is(error)) {
-    return new BadRequest({ contentType: error.contentType });
-  }
   if (BodySizeError.is(error)) {
     return new PayloadTooLarge({ maximumBodySize: error.maximumBodySize });
-  }
-  if (HeaderFormatError.is(error)) {
-    return new BadRequest({ header: error.headerName });
   }
   return undefined;
 }
 
 export function defaultErrorHandler(mappings: readonly HttpErrorMapping[] = []): ErrorHandler<HttpContext> {
-  const registrations = new Set(mappings);
+  const registrations = new Set([invalidRequest, ...mappings]);
 
   return Object.assign(
     async (error: unknown, _input: unknown, { res }: HttpContext) => {

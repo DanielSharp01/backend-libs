@@ -7,7 +7,7 @@ describe("public API", () => {
     expect(Object.keys(httpAuth).sort()).toEqual([
       "AuthenticationRequired",
       "MalformedBearerHeader",
-      "authErrorMapper",
+      "authErrors",
       "authentication",
       "bearerTokenScheme",
       "cookieScheme",

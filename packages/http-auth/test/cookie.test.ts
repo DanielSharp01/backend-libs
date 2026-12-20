@@ -7,7 +7,7 @@ describe("cookieScheme", () => {
   it("is security metadata and reads its validated cookie", async () => {
     const scheme = cookieScheme("session");
 
-    expect(scheme.metadata).toEqual({
+    expect(scheme.metadata).toMatchObject({
       securitySchemes: { session: { scheme: "cookie", cookieName: "session" } },
     });
     await expect(scheme.read(context({ unrelated: "value", session: "abc+123" }))).resolves.toBe("abc+123");

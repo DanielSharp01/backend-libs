@@ -16,6 +16,7 @@ export function cookieScheme<TCookieName extends string>(
 ) {
   const validator = validateCookies(z.object({ [cookieName]: z.string().optional() }));
   const metadata = {
+    responses: validator.metadata.responses,
     securitySchemes: {
       [cookieName]: { scheme: "cookie", cookieName },
     },

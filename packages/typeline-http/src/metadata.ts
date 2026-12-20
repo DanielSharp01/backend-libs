@@ -13,7 +13,7 @@ export interface HttpBodyMetadata {
   schema: ZodType<any, any>;
 }
 
-interface HttpResponseMetadata {
+export interface HttpResponseMetadata {
   status: number | "default";
   description?: string;
   errorMapping?: HttpErrorMapping;

@@ -1,9 +1,8 @@
-import { OAuthDeniedError, OAuthError, SessionInvalidError } from "@danielsharp/auth";
-import { BadRequest, Unauthorized, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
+import { OAuthError, SessionInvalidError, type OAuthProvider } from "@danielsharp/auth";
+import { defaultErrorHandler, resEnd, router, swagger, type HttpContext, type HttpMetadata } from "@danielsharp/typeline-http";
 import { describe, expect, it, vi } from "vitest";
 
-import { authentication, authErrorMapper, AuthenticationRequired } from "../src/auth";
-import { MalformedBearerHeader } from "../src/bearer";
+import { authentication, AuthenticationRequired, authErrors, bearerTokenScheme, cookieScheme, oauthCallback } from "../src";
 
 const metadata = {
   securitySchemes: { session: { scheme: "cookie", cookieName: "session" } },
@@ -24,7 +23,7 @@ describe("authentication", () => {
       auth: { userId: "user:session-id" },
     });
     expect(verify).toHaveBeenCalledWith("session-id");
-    expect(middleware.metadata).toEqual({ ...metadata, optionalSecurity: false });
+    expect(middleware.metadata).toMatchObject({ ...metadata, optionalSecurity: false });
   });
 
   it("rejects missing required credentials without calling verify", async () => {
@@ -50,7 +49,7 @@ describe("authentication", () => {
     expect(result).toEqual({ retained: true, auth: undefined });
     expect(Object.hasOwn(result, "auth")).toBe(true);
     expect(verify).not.toHaveBeenCalled();
-    expect(middleware.metadata).toEqual({ ...metadata, optionalSecurity: true });
+    expect(middleware.metadata).toMatchObject({ ...metadata, optionalSecurity: true });
   });
 
   it("verifies provided optional credentials and preserves provider failures", async () => {
@@ -65,16 +64,96 @@ describe("authentication", () => {
   });
 });
 
-describe("authErrorMapper", () => {
-  it("maps malformed headers to 400 and authentication failures to 401", () => {
-    expect(authErrorMapper(new MalformedBearerHeader())).toBeInstanceOf(BadRequest);
-    expect(authErrorMapper(new AuthenticationRequired())).toBeInstanceOf(Unauthorized);
-    expect(authErrorMapper(new SessionInvalidError())).toBeInstanceOf(Unauthorized);
-    expect(authErrorMapper(new OAuthError(new Error("exchange failed")))).toBeInstanceOf(Unauthorized);
-    expect(authErrorMapper(new OAuthDeniedError())).toBeInstanceOf(Unauthorized);
-  });
+it("documents and returns the failures of each auth mode", async () => {
+  const app = router({ onError: defaultErrorHandler(authErrors) });
+  const api = app.use({ metadata: { openApi: true } });
+  const sessionProvider = {
+    verify() {
+      throw new SessionInvalidError();
+    },
+  };
+  const bearer = authentication({ scheme: bearerTokenScheme("access"), sessionProvider });
+  const cookie = authentication({ scheme: cookieScheme("session"), sessionProvider });
+  const provider = {
+    getAuthorizationUrl: vi.fn(),
+    async getIdentity() {
+      throw new OAuthError(new Error("private provider failure"));
+    },
+  } satisfies OAuthProvider<unknown>;
+  const callbackOptions = { provider, redirectUri: "https://example.test/callback" };
+  api.get("/required", (line) => line.pipe(bearer.required()).pipe(resEnd(204)));
+  api.get("/optional", (line) => line.pipe(bearer.optional()).pipe(resEnd(204)));
+  api.get("/cookies", (line) => line.pipe(cookie.optional()).pipe(resEnd(204)));
+  api.get("/callback", (line) =>
+    line.pipe(() => ({ pkce: { codeVerifier: "verifier" } })).pipe(oauthCallback(callbackOptions)),
+  );
+  api.get("/redirect", (line) =>
+    line
+      .pipe(() => ({ pkce: { codeVerifier: "verifier" } }))
+      .pipe(oauthCallback({ ...callbackOptions, onError: { redirect: "/login" } })),
+  );
 
-  it("leaves unrelated errors unmapped", () => {
-    expect(authErrorMapper(new Error("unrelated"))).toBeUndefined();
+  const { document, warnings } = swagger(app, { info: { title: "Auth API", version: "1" } });
+  expect(warnings.filter(({ code }) => code === "unregistered-http-error")).toEqual([]);
+  const documentedResponse = (path: string, status: number) => document.paths?.[path]?.get?.responses?.[status];
+  const schemaFor = (key: string) => ({ properties: { key: { const: key } } });
+  expect(documentedResponse("/required", 401)).toMatchObject({
+    content: { "application/json": {
+      schema: { oneOf: [schemaFor("authentication-required"), schemaFor("invalid-session")] },
+    } },
   });
+  expect(documentedResponse("/optional", 401)).toHaveProperty(
+    "content.application/json.schema.properties.key.const",
+    "invalid-session",
+  );
+  expect(documentedResponse("/optional", 400)).toHaveProperty(
+    "content.application/json.schema.properties.key.const",
+    "malformed-bearer-header",
+  );
+  expect(documentedResponse("/cookies", 400)).toHaveProperty(
+    "content.application/json.schema.properties.key.const",
+    "invalid-request",
+  );
+  expect(documentedResponse("/callback", 401)).toMatchObject({
+    content: { "application/json": {
+      schema: { oneOf: [schemaFor("oauth-denied"), schemaFor("oauth-error")] },
+    } },
+  });
+  expect(Object.keys(document.paths?.["/redirect"]?.get?.responses ?? {})).toEqual(["302", "400"]);
+
+  app.compile();
+  const server = await app.mount({ port: 0, hostname: "127.0.0.1" });
+  try {
+    const address = server.address();
+    if (typeof address !== "object" || address === null) throw new Error("Expected a TCP server address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const cases = [
+      ["/required", {}, 401, "authentication-required", {}],
+      ["/optional", { authorization: "Bearer expired" }, 401, "invalid-session", {}],
+      ["/optional", { authorization: "Basic not-a-bearer-token" }, 400, "malformed-bearer-header", { header: "authorization" }],
+      ["/cookies", { cookie: "malformed" }, 400, "invalid-request", {
+        source: "cookies",
+        issues: [{ path: [], code: "invalid_cookie" }],
+      }],
+      ["/callback?error=access_denied", {}, 401, "oauth-denied", {}],
+      ["/callback?code=bad&state=state", {}, 401, "oauth-error", {}],
+    ] as const;
+    for (const [path, headers, statusCode, key, fields] of cases) {
+      const response = await fetch(`${base}${path}`, { headers });
+      expect(response.status).toBe(statusCode);
+      expect(await response.json()).toEqual({
+        error: statusCode === 400 ? "BadRequest" : "Unauthorized",
+        statusCode,
+        key,
+        ...fields,
+      });
+    }
+    const anonymous = await fetch(`${base}/optional`);
+    expect(anonymous.status).toBe(204);
+    const redirect = await fetch(`${base}/redirect?error=access_denied`, { redirect: "manual" });
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe("/login?error=oauth_denied");
+  } finally {
+    await server[Symbol.asyncDispose]();
+  }
 });

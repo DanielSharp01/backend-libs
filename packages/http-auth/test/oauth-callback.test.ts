@@ -94,9 +94,11 @@ describe("oauthCallback", () => {
   });
 
   it("documents the callback query, and the redirect only when it can happen", () => {
-    expect(Object.keys(oauthCallback({ provider: provider(), redirectUri }).metadata)).toEqual(["query"]);
-    expect(oauthCallback({ provider: provider(), redirectUri, onError: { redirect: "/login" } }).metadata).toMatchObject({
-      responses: [{ status: 302 }],
-    });
+    const throwing = oauthCallback({ provider: provider(), redirectUri }).metadata;
+    const redirecting = oauthCallback({ provider: provider(), redirectUri, onError: { redirect: "/login" } }).metadata;
+    expect(throwing.query).toBeDefined();
+    expect(redirecting.query).toBe(throwing.query);
+    expect(throwing.responses.map(({ status }) => status)).toEqual([400, 401, 401]);
+    expect(redirecting.responses.map(({ status }) => status)).toEqual([400, 302]);
   });
 });

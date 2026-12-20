@@ -53,8 +53,11 @@ describe("flashCookie", () => {
     expect(res.clearCookie).toHaveBeenCalledWith("__Host-pkce", { path: "/", secure: true });
   });
 
-  it("documents the cookie it reads", () => {
-    expect(Object.keys(invite.take("invite").metadata)).toEqual(["cookies"]);
+  it("documents the cookie it reads and its bad-request response", () => {
+    expect(invite.take("invite").metadata).toMatchObject({
+      cookies: expect.anything(),
+      responses: [{ status: 400 }],
+    });
   });
 });
 
