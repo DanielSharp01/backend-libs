@@ -10,6 +10,7 @@ export interface IssuedSession {
 export interface SessionProvider<TSession> {
   issue(session: TSession): Promise<IssuedSession>;
   verify(sessionId: string): Promise<TSession>;
+  renew(sessionId: string): Promise<IssuedSession>;
   revoke(sessionId: string): Promise<void>;
 }
 
@@ -39,6 +40,13 @@ export function sessionProvider<TSession>(
       }
       return session;
     },
+    async renew(sessionId) {
+      const expiresAt = new Date(now() + expiresInMs);
+      if (!(await store.renewSession(hashToken(sessionId), expiresAt))) {
+        throw new SessionInvalidError();
+      }
+      return { sessionId, expiresAt };
+    },
     async revoke(sessionId) {
       await store.deleteSession(hashToken(sessionId));
     },
@@ -48,5 +56,7 @@ export function sessionProvider<TSession>(
 export interface SessionStore<TSession> {
   setSession(idHash: string, session: TSession, expiresAt: Date): Awaitable<void>;
   getSession(idHash: string): Awaitable<TSession | null>;
+  /** Moves a live session's expiry; false when the session is gone. */
+  renewSession(idHash: string, expiresAt: Date): Awaitable<boolean>;
   deleteSession(idHash: string): Awaitable<void>;
 }

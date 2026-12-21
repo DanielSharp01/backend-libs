@@ -21,6 +21,12 @@ function createStore(now: () => number = Date.now) {
     deleteSession: vi.fn((idHash) => {
       sessions.delete(idHash);
     }),
+    renewSession: vi.fn((idHash, expiresAt) => {
+      const stored = sessions.get(idHash);
+      if (!stored || stored.expiresAt.getTime() <= now()) return false;
+      sessions.set(idHash, { ...stored, expiresAt });
+      return true;
+    }),
   };
 
   return store;
@@ -71,6 +77,33 @@ describe("sessionProvider", () => {
 
     expect(store.deleteSession).toHaveBeenCalledWith(hashToken(issued.sessionId));
     await expect(provider.verify(issued.sessionId)).rejects.toBeInstanceOf(SessionInvalidError);
+  });
+
+  it("renews a session to a full lifetime from now", async () => {
+    let now = new Date("2026-01-01T00:00:00.000Z").getTime();
+    const store = createStore(() => now);
+    const provider = sessionProvider(store, { expiresInMs: 60_000, now: () => now });
+    const issued = await provider.issue({ userId: "user-1" });
+
+    now += 50_000;
+    const renewed = await provider.renew(issued.sessionId);
+    now = issued.expiresAt.getTime();
+
+    expect(renewed).toEqual({ sessionId: issued.sessionId, expiresAt: new Date(issued.expiresAt.getTime() + 50_000) });
+    await expect(provider.verify(issued.sessionId)).resolves.toEqual({ userId: "user-1" });
+  });
+
+  it("refuses to renew a revoked or expired session", async () => {
+    let now = new Date("2026-01-01T00:00:00.000Z").getTime();
+    const provider = sessionProvider(createStore(() => now), { expiresInMs: 60_000, now: () => now });
+    const revoked = await provider.issue({ userId: "user-1" });
+    const expired = await provider.issue({ userId: "user-2" });
+
+    await provider.revoke(revoked.sessionId);
+    now = expired.expiresAt.getTime();
+
+    await expect(provider.renew(revoked.sessionId)).rejects.toBeInstanceOf(SessionInvalidError);
+    await expect(provider.renew(expired.sessionId)).rejects.toBeInstanceOf(SessionInvalidError);
   });
 
   it("requires a positive finite expiry", () => {
