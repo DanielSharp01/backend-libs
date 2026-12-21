@@ -1,4 +1,4 @@
-import { CodeChallengeMethod, OAuth2Client } from "google-auth-library";
+import { CodeChallengeMethod, OAuth2Client, type TokenPayload } from "google-auth-library";
 import { OAuthError } from "./errors";
 import type { OAuthProvider } from "./oauth";
 
@@ -20,14 +20,40 @@ export interface GoogleOauthOptions {
   scopes?: readonly string[];
 }
 
+export interface GoogleIdTokenRequest {
+  idToken: string;
+  /** The nonce the app asked Google to put in the token, when it sent one. */
+  nonce?: string;
+}
+
+export interface GoogleOauthProvider extends OAuthProvider<GoogleIdentity> {
+  /**
+   * Turns an ID token a native app got from Google into an identity, with no redirect or code exchange.
+   * The app has to request it for this provider's client ID (Android's `serverClientId`).
+   */
+  verifyIdToken(request: GoogleIdTokenRequest): Promise<GoogleIdentity>;
+}
+
 const defaultScopes = ["openid", "email", "profile"] as const;
 
 export function googleOauth({
   clientId,
   clientSecret,
   scopes = defaultScopes,
-}: GoogleOauthOptions): OAuthProvider<GoogleIdentity> {
+}: GoogleOauthOptions): GoogleOauthProvider {
   const client = new OAuth2Client(clientId, clientSecret);
+
+  async function verifiedPayload(idToken: string, nonce: string | undefined): Promise<TokenPayload> {
+    const ticket = await client.verifyIdToken({ idToken, audience: clientId });
+    const payload = ticket.getPayload();
+    if (!payload) {
+      throw new Error("Failed to get payload from Google ID token.");
+    }
+    if (nonce !== undefined && payload.nonce !== nonce) {
+      throw new Error("Google ID token nonce does not match the OAuth request.");
+    }
+    return payload;
+  }
 
   return {
     getAuthorizationUrl(request) {
@@ -55,31 +81,31 @@ export function googleOauth({
           redirect_uri: request.redirectUri,
           ...(request.codeVerifier === undefined ? {} : { codeVerifier: request.codeVerifier }),
         });
-        const ticket = await client.verifyIdToken({
-          idToken: token.tokens.id_token as string,
-          audience: clientId,
-        });
-        const payload = ticket.getPayload();
-        if (!payload) {
-          throw new Error("Failed to get payload from Google ID token.");
-        }
-        if (request.nonce !== undefined && payload.nonce !== request.nonce) {
-          throw new Error("Google ID token nonce does not match the OAuth request.");
-        }
-        return {
-          sub: payload.sub,
-          email: payload.email,
-          emailVerified: payload.email_verified,
-          hostedDomain: payload.hd,
-          name: payload.name,
-          givenName: payload.given_name,
-          familyName: payload.family_name,
-          picture: payload.picture,
-          locale: payload.locale,
-        };
+        return payloadToIdentity(await verifiedPayload(token.tokens.id_token as string, request.nonce));
       } catch (error) {
         throw new OAuthError(error);
       }
     },
+    async verifyIdToken({ idToken, nonce }) {
+      try {
+        return payloadToIdentity(await verifiedPayload(idToken, nonce));
+      } catch (error) {
+        throw new OAuthError(error);
+      }
+    },
+  };
+}
+
+function payloadToIdentity(payload: TokenPayload): GoogleIdentity {
+  return {
+    sub: payload.sub,
+    email: payload.email,
+    emailVerified: payload.email_verified,
+    hostedDomain: payload.hd,
+    name: payload.name,
+    givenName: payload.given_name,
+    familyName: payload.family_name,
+    picture: payload.picture,
+    locale: payload.locale,
   };
 }

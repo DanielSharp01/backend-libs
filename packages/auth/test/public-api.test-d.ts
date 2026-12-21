@@ -90,6 +90,7 @@ expectTypeOf(
     nonce: "nonce",
   }),
 ).toEqualTypeOf<Promise<GoogleIdentity>>();
+expectTypeOf(google.verifyIdToken({ idToken: "id-token", nonce: "nonce" })).toEqualTypeOf<Promise<GoogleIdentity>>();
 
 declare const error: unknown;
 if (OAuthDeniedError.is(error)) {
