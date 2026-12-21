@@ -148,12 +148,13 @@ export function validateFile<TInput extends object, TSchema extends ZodFile, TCo
 export function validateHeaders<TInput extends object, TSchema extends ObjectSchema, TContext extends HttpContext>(
   schema: TSchema,
 ) {
+  const stringifiedSchema = zodStringify(schema);
   return {
     mw: async (
       input: TInput,
       context: TContext,
     ): Promise<Merge<TInput, { headers: Merge<ExistingObject<TInput, "headers">, output<TSchema>> }>> => {
-      let parsedHeaders = validatedParse("headers", schema, context.req.headers);
+      let parsedHeaders = validatedParse("headers", stringifiedSchema, context.req.headers);
       if ("headers" in input && typeof input.headers === "object" && input.headers !== null) {
         parsedHeaders = { ...input.headers, ...parsedHeaders };
       }
@@ -170,12 +171,13 @@ export function validateHeaders<TInput extends object, TSchema extends ObjectSch
 export function validateCookies<TInput extends object, TSchema extends ObjectSchema, TContext extends HttpContext>(
   schema: TSchema,
 ) {
+  const stringifiedSchema = zodStringify(schema);
   return {
     mw: async (
       input: TInput,
       context: TContext,
     ): Promise<Merge<TInput, { cookies: Merge<ExistingObject<TInput, "cookies">, output<TSchema>> }>> => {
-      let parsedCookies = validatedParse("cookies", schema, context.req.readCookies());
+      let parsedCookies = validatedParse("cookies", stringifiedSchema, context.req.readCookies());
       if (
         "cookies" in input &&
         typeof input.cookies === "object" &&
@@ -197,12 +199,13 @@ export function validateCookies<TInput extends object, TSchema extends ObjectSch
 export function validateQuery<TInput extends object, TSchema extends ObjectSchema, TContext extends HttpContext>(
   schema: TSchema,
 ) {
+  const stringifiedSchema = zodStringify(schema);
   return {
     mw: async (
       input: TInput,
       context: TContext,
     ): Promise<Merge<TInput, { query: Merge<ExistingObject<TInput, "query">, output<TSchema>> }>> => {
-      let parsedQuery = validatedParse("query", schema, context.req.query);
+      let parsedQuery = validatedParse("query", stringifiedSchema, context.req.query);
       if ("query" in input && typeof input.query === "object" && input.query !== null) {
         parsedQuery = { ...input.query, ...parsedQuery };
       }
@@ -219,12 +222,13 @@ export function validateQuery<TInput extends object, TSchema extends ObjectSchem
 export function validateParams<TInput extends object, TSchema extends ObjectSchema, TContext extends HttpContext>(
   schema: TSchema,
 ) {
+  const stringifiedSchema = zodStringify(schema);
   return {
     mw: async (
       input: TInput,
       context: TContext,
     ): Promise<Merge<TInput, { params: Merge<ExistingObject<TInput, "params">, output<TSchema>> }>> => {
-      let parsedParams = validatedParse("params", schema, context.req.route?.params);
+      let parsedParams = validatedParse("params", stringifiedSchema, context.req.route?.params);
       if ("params" in input && typeof input.params === "object" && input.params !== null) {
         parsedParams = { ...input.params, ...parsedParams };
       }

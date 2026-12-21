@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { File } from "node:buffer";
 import { Readable } from "node:stream";
 
+import { zodStringify } from "@danielsharp/zod";
 import { describe, expect, it } from "vitest";
 import { z, ZodError } from "zod";
 
@@ -281,6 +282,41 @@ describe("HTTP validators", () => {
     await expect(validateParams(z.object({ id: z.coerce.number() })).mw({}, input)).resolves.toEqual({
       params: { id: 42 },
     });
+  });
+
+  it("reads numbers, booleans and dates written as text in headers, cookies, query values and route params", async () => {
+    const input = routedContext("GET", "/users/42?page=3&preview=true&since=2026-01-02");
+    const query = z.object({
+      page: z.number(),
+      preview: z.boolean().default(false),
+      since: z.date(),
+      limit: z.int().default(20),
+    });
+
+    await expect(validateHeaders(z.object({ "x-count": z.number() })).mw({}, input)).resolves.toEqual({
+      headers: { "x-count": 2 },
+    });
+    await expect(validateCookies(z.object({ enabled: z.boolean() })).mw({}, input)).resolves.toEqual({
+      cookies: { enabled: true },
+    });
+    await expect(validateQuery(query).mw({}, input)).resolves.toEqual({
+      query: { page: 3, preview: true, since: new Date("2026-01-02"), limit: 20 },
+    });
+    await expect(validateParams(z.object({ id: z.number() })).mw({}, input)).resolves.toEqual({ params: { id: 42 } });
+  });
+
+  it("accepts a schema that already went through zodStringify", async () => {
+    const schema = zodStringify(z.object({ page: z.number(), preview: z.boolean() }));
+
+    await expect(validateQuery(schema).mw({}, requestContext("GET", "/users?page=3&preview=0"))).resolves.toEqual({
+      query: { page: 3, preview: false },
+    });
+  });
+
+  it.each(["page=", "page=three", "page=0"])("refuses %s for a positive number", async (query) => {
+    await expect(
+      validateQuery(z.object({ page: z.number().positive() })).mw({}, requestContext("GET", `/users?${query}`)),
+    ).rejects.toMatchObject({ code: HttpValidationError.code, source: "query" });
   });
 
   it("matches header schema keys case-insensitively and preserves their declared casing", async () => {
