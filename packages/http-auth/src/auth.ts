@@ -39,18 +39,17 @@ export const invalidSession = httpError(SessionInvalidError, {
 const optionalErrors = swaggerErrors([invalidSession]).metadata.responses;
 const requiredErrors = swaggerErrors([authenticationRequired, invalidSession]).metadata.responses;
 
-export function authentication<TAuth>({
-  scheme,
-  sessionProvider,
-}: {
-  scheme: {
-    metadata: HttpMetadata;
-    read(context: HttpContext): Awaitable<string | undefined>;
-  };
-  sessionProvider: {
-    verify(sessionId: string): Awaitable<TAuth>;
-  };
-}): {
+interface AuthScheme {
+  metadata: HttpMetadata;
+  read(context: HttpContext): Awaitable<string | undefined>;
+}
+
+interface RenewedSession {
+  sessionId: string;
+  expiresAt: Date;
+}
+
+interface Authentication<TAuth> {
   optional<TInput extends object>(): {
     metadata: HttpMetadata;
     mw(input: TInput, context: HttpContext): Promise<Merge<TInput, { auth: TAuth | undefined }>>;
@@ -59,7 +58,35 @@ export function authentication<TAuth>({
     metadata: HttpMetadata;
     mw(input: TInput, context: HttpContext): Promise<Merge<TInput, { auth: TAuth }>>;
   };
-} {
+}
+
+interface FixedSessions<TAuth> {
+  scheme: AuthScheme;
+  sessionProvider: { verify(sessionId: string): Awaitable<TAuth> };
+  sliding?: false;
+}
+
+/** Every verified request renews the session and sets the credential again with its new expiry. */
+interface SlidingSessions<TAuth> {
+  scheme: AuthScheme & { set(session: RenewedSession, context: HttpContext): void };
+  sessionProvider: {
+    verify(sessionId: string): Awaitable<TAuth>;
+    renew(sessionId: string): Awaitable<RenewedSession>;
+  };
+  sliding: true;
+}
+
+export function authentication<TAuth>(options: FixedSessions<TAuth> | SlidingSessions<TAuth>): Authentication<TAuth> {
+  const { scheme } = options;
+
+  async function verify(sessionId: string, context: HttpContext): Promise<TAuth> {
+    const auth = await options.sessionProvider.verify(sessionId);
+    if (options.sliding) {
+      options.scheme.set(await options.sessionProvider.renew(sessionId), context);
+    }
+    return auth;
+  }
+
   return {
     optional<TInput extends object>() {
       return {
@@ -70,7 +97,7 @@ export function authentication<TAuth>({
         } satisfies HttpMetadata,
         async mw(input: TInput, context: HttpContext): Promise<Merge<TInput, { auth: TAuth | undefined }>> {
           const sessionId = await scheme.read(context);
-          const verified = sessionId === undefined ? undefined : await sessionProvider.verify(sessionId);
+          const verified = sessionId === undefined ? undefined : await verify(sessionId, context);
           return { ...input, auth: verified };
         },
       };
@@ -85,7 +112,7 @@ export function authentication<TAuth>({
         async mw(input: TInput, context: HttpContext): Promise<Merge<TInput, { auth: TAuth }>> {
           const sessionId = await scheme.read(context);
           if (sessionId === undefined) throw new AuthenticationRequired();
-          return { ...input, auth: await sessionProvider.verify(sessionId) };
+          return { ...input, auth: await verify(sessionId, context) };
         },
       };
     },

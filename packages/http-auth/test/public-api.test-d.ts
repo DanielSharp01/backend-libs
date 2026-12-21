@@ -84,3 +84,10 @@ expectTypeOf(MalformedBearerHeader.is).toBeFunction();
 
 // @ts-expect-error Session verification always receives a string credential.
 authentication({ scheme: cookie, sessionProvider: { verify(sessionId: number) {} } });
+
+declare const renewing: { verify(sessionId: string): Promise<{ userId: string }>; renew(sessionId: string): Promise<{ sessionId: string; expiresAt: Date }> };
+authentication({ scheme: cookie, sessionProvider: renewing, sliding: true });
+// @ts-expect-error A bearer token can't be set again, so it can't slide.
+authentication({ scheme: bearer, sessionProvider: renewing, sliding: true });
+// @ts-expect-error Sliding needs a provider that can renew.
+authentication({ scheme: cookie, sessionProvider: { verify: async () => ({}) }, sliding: true });

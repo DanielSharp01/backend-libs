@@ -62,6 +62,49 @@ describe("authentication", () => {
 
     await expect(middleware.mw({}, context)).rejects.toBe(invalid);
   });
+
+  it("renews a sliding session and sets the credential with its new expiry", async () => {
+    const renewed = { sessionId: "session-id", expiresAt: new Date("2026-01-08T00:00:00.000Z") };
+    const set = vi.fn();
+    const renew = vi.fn(async () => renewed);
+    const middleware = authentication({
+      scheme: { metadata, read: () => "session-id", set },
+      sessionProvider: { verify: async () => ({ userId: "user-1" }), renew },
+      sliding: true,
+    }).required();
+
+    await expect(middleware.mw({}, context)).resolves.toEqual({ auth: { userId: "user-1" } });
+    expect(renew).toHaveBeenCalledWith("session-id");
+    expect(set).toHaveBeenCalledWith(renewed, context);
+  });
+
+  it("leaves the credential alone without sliding", async () => {
+    const set = vi.fn();
+    const renew = vi.fn();
+    const middleware = authentication({
+      scheme: { metadata, read: () => "session-id", set },
+      sessionProvider: { verify: async () => ({ userId: "user-1" }), renew },
+    }).optional();
+
+    await middleware.mw({}, context);
+
+    expect(renew).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it("renews nothing when verification fails", async () => {
+    const set = vi.fn();
+    const renew = vi.fn();
+    const middleware = authentication({
+      scheme: { metadata, read: () => "expired-session", set },
+      sessionProvider: { verify: vi.fn().mockRejectedValue(new SessionInvalidError()), renew },
+      sliding: true,
+    }).required();
+
+    await expect(middleware.mw({}, context)).rejects.toBeInstanceOf(SessionInvalidError);
+    expect(renew).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+  });
 });
 
 it("documents and returns the failures of each auth mode", async () => {
