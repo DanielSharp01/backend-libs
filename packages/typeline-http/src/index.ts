@@ -102,7 +102,7 @@ export { swagger } from "./swagger";
 export type { OpenApiDocument, SwaggerBuildResult, SwaggerOptions, SwaggerWarning } from "./swagger";
 
 export { router, defaultErrorHandler } from "./router";
-export type { HttpContext, MountOptions, RootRouter, Router, RouterOptions } from "./router";
+export type { DefaultErrorHandlerOptions, HttpContext, MountOptions, RootRouter, Router, RouterOptions } from "./router";
 
 export { throwIfNotFound } from "./throw-if-not-found";
 

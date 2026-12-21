@@ -384,6 +384,22 @@ describe("default error handler", () => {
     expect(unmapped.send).toHaveBeenCalledWith({ error: "InternalServerError", statusCode: 500 });
   });
 
+  it("reports only the errors nothing maps", async () => {
+    const onUnexpected = vi.fn();
+    const handler = defaultErrorHandler([httpError(TypeError, { status: 409, key: "mapped" })], { onUnexpected });
+    const route = { method: "GET", path: "/items", contentType: "application/json" };
+
+    for (const expected of [new ImATeapot(), new RouteNotMatchedError({ status: "path-not-found" }, route), new TypeError()]) {
+      await handler(expected, {}, errorResponse().request);
+    }
+    expect(onUnexpected).not.toHaveBeenCalled();
+
+    const unexpected = new Error("database down");
+    const { request } = errorResponse();
+    await handler(unexpected, {}, request);
+    expect(onUnexpected).toHaveBeenCalledExactlyOnceWith(unexpected, request);
+  });
+
   it("absorbs and reports failures while sending a self-sending HTTP error", async () => {
     const sendFailure = new Error("send failed");
     const send = vi.fn(() => {

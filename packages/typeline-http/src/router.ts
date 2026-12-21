@@ -293,11 +293,20 @@ function builtInRequestError(error: unknown): HttpError | undefined {
   return undefined;
 }
 
-export function defaultErrorHandler(mappings: readonly HttpErrorMapping[] = []): ErrorHandler<HttpContext> {
+export interface DefaultErrorHandlerOptions {
+  /** Called for an error nothing maps, just before it's answered with a bare 500: the place to log it. */
+  onUnexpected?: (error: unknown, context: HttpContext) => void;
+}
+
+export function defaultErrorHandler(
+  mappings: readonly HttpErrorMapping[] = [],
+  { onUnexpected }: DefaultErrorHandlerOptions = {},
+): ErrorHandler<HttpContext> {
   const registrations = new Set([invalidRequest, ...mappings]);
 
   return Object.assign(
-    async (error: unknown, _input: unknown, { res }: HttpContext) => {
+    async (error: unknown, _input: unknown, context: HttpContext) => {
+      const { res } = context;
       try {
         const httpError = isHttpError(error) ? error : builtInRequestError(error);
         if (httpError) {
@@ -312,6 +321,7 @@ export function defaultErrorHandler(mappings: readonly HttpErrorMapping[] = []):
           return;
         }
 
+        onUnexpected?.(error, context);
         new InternalServerError().send(res);
       } catch (fatalError) {
         console.error("Error inside error handler", fatalError);
