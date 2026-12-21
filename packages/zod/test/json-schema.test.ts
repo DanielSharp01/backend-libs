@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { zodJsonSchemas } from "../src/json-schema";
-import { zodReferences } from "../src/references";
 
 describe("Zod JSON Schemas", () => {
   it("projects the left input and right output sides of pipes without running transforms", () => {
@@ -71,10 +70,8 @@ describe("Zod JSON Schemas", () => {
 
   it("uses the HTTP date transport schemas in each direction", () => {
     const explicit = new Date("2026-08-20T07:00:00.000Z");
-    const references = zodReferences();
-    const input = z.date().register(references.registry, { examples: [explicit] });
+    const input = z.date().meta({ examples: [explicit] });
     const result = zodJsonSchemas({
-      references,
       schemas: {
         input: { schemas: [input], io: "input" },
         output: { schemas: [z.date().default(explicit)], io: "output" },
@@ -96,14 +93,13 @@ describe("Zod JSON Schemas", () => {
   });
 
   it("documents bounded dates additively and reports the approximation", () => {
-    const references = zodReferences();
     const schema = z
       .date()
       .min(new Date("2026-01-01"))
       .max(new Date("2026-12-31"))
-      .register(references.registry, { description: "Creation date." });
+      .meta({ description: "Creation date." });
 
-    const result = zodJsonSchemas({ references, schemas: { input: { schemas: [schema], io: "input" } } });
+    const result = zodJsonSchemas({ schemas: { input: { schemas: [schema], io: "input" } } });
 
     expect(result.schemas.input).toHaveProperty(
       "description",
@@ -167,7 +163,6 @@ describe("Zod JSON Schemas", () => {
       type: "object",
       properties: { value: { type: "string" } },
       required: ["value"],
-      additionalProperties: false,
     });
     expect(result.schemas.input).toEqual({ type: "string" });
     expect(result.schemas.output).toEqual({ type: "number", default: 1 });
@@ -318,14 +313,12 @@ describe("Zod JSON Schemas", () => {
     expect(result.requiredSchemas).toEqual(new Set());
   });
 
-  it("emits only reachable named references", () => {
-    const references = zodReferences();
-    const Address = references.asReference(z.object({ city: z.string() }), "Address");
-    const User = references.asReference(z.object({ id: z.string(), address: Address }), "User");
-    references.asReference(z.object({ ignored: z.boolean() }), "Unused");
+  it("emits only reachable named schemas", () => {
+    const Address = z.object({ city: z.string() }).meta({ id: "Address" });
+    const User = z.object({ id: z.string(), address: Address }).meta({ id: "User" });
+    z.object({ ignored: z.boolean() }).meta({ id: "Unused" });
 
     const result = zodJsonSchemas({
-      references,
       schemas: {
         body: { schemas: [z.object({ user: User })], io: "input" },
       },
@@ -354,11 +347,9 @@ describe("Zod JSON Schemas", () => {
   });
 
   it("does not merge named references into adjacent object runs", () => {
-    const references = zodReferences();
-    const Named = references.asReference(z.object({ named: z.string() }), "Named");
+    const Named = z.object({ named: z.string() }).meta({ id: "Named" });
 
     const result = zodJsonSchemas({
-      references,
       schemas: {
         body: { schemas: [Named, z.object({ local: z.number() })], io: "input" },
       },
@@ -378,14 +369,11 @@ describe("Zod JSON Schemas", () => {
   });
 
   it("keeps intersections visible inside named components", () => {
-    const references = zodReferences();
-    const Combined = references.asReference(
-      z.intersection(z.object({ left: z.string() }), z.object({ right: z.number() })),
-      "Combined",
-    );
+    const Combined = z
+      .intersection(z.object({ left: z.string() }), z.object({ right: z.number() }))
+      .meta({ id: "Combined" });
 
     const result = zodJsonSchemas({
-      references,
       schemas: { body: { schemas: [Combined], io: "input" } },
     });
 
@@ -399,14 +387,9 @@ describe("Zod JSON Schemas", () => {
   });
 
   it("keeps parameter-group references inline", () => {
-    const references = zodReferences();
-    const Filter = references.asReference(
-      z.object({ value: z.string().register(references.registry, { description: "Filter value" }) }),
-      "Filter",
-    );
+    const Filter = z.object({ value: z.string().meta({ description: "Filter value" }) }).meta({ id: "Filter" });
 
     const result = zodJsonSchemas({
-      references,
       schemas: {
         query: {
           schemas: [z.object({ filter: Filter })],
@@ -611,80 +594,120 @@ describe("Zod JSON Schemas", () => {
     expect(result.requiredSchemas).toEqual(new Set(["required"]));
   });
 
-  it("inlines direction conflicts while preserving nonconflicting references", () => {
-    const references = zodReferences();
-    const Shared = references.asReference(z.object({ value: z.string() }), "Shared");
-    const InputOnly = references.asReference(z.object({ input: z.string() }), "InputOnly");
-    const OutputOnly = references.asReference(z.object({ output: z.string() }), "OutputOnly");
+  it("shares one component between both sides when they come out the same", () => {
+    const Food = z
+      .object({ name: z.string().describe("As on the label"), grams: z.number().nullable() })
+      .meta({ id: "Food" });
 
     const result = zodJsonSchemas({
-      references,
       schemas: {
-        input: { schemas: [z.object({ shared: Shared, inputOnly: InputOnly })], io: "input" },
-        output: { schemas: [z.object({ shared: Shared, outputOnly: OutputOnly })], io: "output" },
+        input: { schemas: [Food], io: "input" },
+        output: { schemas: [z.array(Food)], io: "output" },
       },
     });
 
-    expect(result.referenceDirectionConflicts).toEqual(["Shared"]);
-    expect(result.components).toEqual({
-      InputOnly: {
-        type: "object",
-        properties: { input: { type: "string" } },
-        required: ["input"],
-      },
-      OutputOnly: {
-        type: "object",
-        properties: { output: { type: "string" } },
-        required: ["output"],
-        additionalProperties: false,
-      },
-    });
-    expect(result.schemas.input).not.toHaveProperty("$defs");
-    expect(result.schemas.input).not.toHaveProperty("properties.shared.$ref");
-    expect(result.schemas.output).not.toHaveProperty("properties.shared.$ref");
-    expect(result.schemas.input).toHaveProperty("properties.inputOnly.$ref", "#/components/schemas/InputOnly");
-    expect(result.schemas.output).toHaveProperty("properties.outputOnly.$ref", "#/components/schemas/OutputOnly");
-  });
-
-  it("keeps independently registered schemas in their own directions", () => {
-    const references = zodReferences();
-    const UserInput = references.asReference(
-      z.object({ value: z.string() }).register(references.registry, { description: "A user" }),
-      "UserInput",
-    );
-    const UserOutput = references.asReference(
-      z.object({ value: z.string() }).register(references.registry, { description: "A user" }),
-      "UserOutput",
-    );
-
-    const result = zodJsonSchemas({
-      references,
-      schemas: {
-        input: { schemas: [UserInput], io: "input" },
-        output: { schemas: [UserOutput], io: "output" },
-      },
-    });
-
-    expect(result.referenceDirectionConflicts).toEqual([]);
     expect(result.schemas).toEqual({
-      input: { $ref: "#/components/schemas/UserInput" },
-      output: { $ref: "#/components/schemas/UserOutput" },
+      input: { $ref: "#/components/schemas/Food" },
+      output: { type: "array", items: { $ref: "#/components/schemas/Food" } },
     });
-    expect(result.components.UserInput).toHaveProperty("description", "A user");
-    expect(result.components.UserOutput).toHaveProperty("description", "A user");
+    expect(result.components).toEqual({
+      Food: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "As on the label" },
+          grams: { anyOf: [{ type: "number" }, { type: "null" }] },
+        },
+        required: ["name", "grams"],
+      },
+    });
   });
 
-  it("ignores global reference IDs when no reference registry is provided", () => {
-    const schema = z.object({ value: z.string() }).meta({ id: "GlobalSchema" });
+  it("gives the input side its own component when a difference sits anywhere inside", () => {
+    const Serving = z.object({ count: z.number().default(1) }).meta({ id: "Serving" });
+    const Food = z.object({ name: z.string(), serving: Serving }).meta({ id: "Food" });
 
-    const result = zodJsonSchemas({ schemas: { body: { schemas: [schema], io: "input" } } });
-
-    expect(result.components).toEqual({});
-    expect(result.schemas.body).toEqual({
-      type: "object",
-      properties: { value: { type: "string" } },
-      required: ["value"],
+    const result = zodJsonSchemas({
+      schemas: {
+        input: { schemas: [Food], io: "input" },
+        output: { schemas: [Food], io: "output" },
+      },
     });
+
+    expect(result.schemas).toEqual({
+      input: { $ref: "#/components/schemas/FoodRequest" },
+      output: { $ref: "#/components/schemas/Food" },
+    });
+    expect(Object.keys(result.components).sort()).toEqual(["Food", "FoodRequest", "Serving", "ServingRequest"]);
+    expect(result.components.FoodRequest).toHaveProperty(
+      "properties.serving.$ref",
+      "#/components/schemas/ServingRequest",
+    );
+    expect(result.components.Food).toHaveProperty("properties.serving.$ref", "#/components/schemas/Serving");
+    expect(result.components.ServingRequest).not.toHaveProperty("required");
+    expect(result.components.Serving).toHaveProperty("required", ["count"]);
+  });
+
+  it("names the input side the same whether or not anything reads the schema", () => {
+    const Food = z.object({ grams: z.number().default(100) }).meta({ id: "Food" });
+
+    const result = zodJsonSchemas({ schemas: { body: { schemas: [Food], io: "input" } } });
+
+    expect(result.schemas.body).toEqual({ $ref: "#/components/schemas/FoodRequest" });
+    expect(Object.keys(result.components)).toEqual(["FoodRequest"]);
+  });
+
+  it("refers a recursive named schema to itself on both sides", () => {
+    const Folder = z
+      .object({
+        open: z.boolean().default(false),
+        get children() {
+          return z.array(Folder);
+        },
+      })
+      .meta({ id: "Folder" });
+
+    const result = zodJsonSchemas({
+      schemas: {
+        input: { schemas: [Folder], io: "input" },
+        output: { schemas: [Folder], io: "output" },
+      },
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(result.components.Folder).toHaveProperty("properties.children.items.$ref", "#/components/schemas/Folder");
+    expect(result.components.FolderRequest).toHaveProperty(
+      "properties.children.items.$ref",
+      "#/components/schemas/FolderRequest",
+    );
+  });
+
+  it("keeps a strict object closed on both sides", () => {
+    const Strict = z.strictObject({ value: z.string() }).meta({ id: "Strict" });
+
+    const result = zodJsonSchemas({
+      schemas: {
+        input: { schemas: [Strict], io: "input" },
+        output: { schemas: [Strict], io: "output" },
+      },
+    });
+
+    expect(Object.keys(result.components)).toEqual(["Strict"]);
+    expect(result.components.Strict).toHaveProperty("additionalProperties", false);
+  });
+
+  it("refuses names it can't keep apart or write", () => {
+    const convert = (...schemas: [z.ZodType, ...z.ZodType[]]) =>
+      zodJsonSchemas({ schemas: { body: { schemas: [z.tuple(schemas)], io: "input" } } });
+
+    expect(() => convert(z.string().meta({ id: "Value" }), z.number().meta({ id: "Value" }))).toThrow(
+      'Two different schemas share the OpenAPI component name "Value".',
+    );
+    expect(() =>
+      convert(z.object({ n: z.number().default(1) }).meta({ id: "Value" }), z.string().meta({ id: "ValueRequest" })),
+    ).toThrow('Schema "Value" needs the OpenAPI component name "ValueRequest"');
+    for (const id of ["", "User Profile", "User/Profile", "ümlaut"]) {
+      expect(() => convert(z.string().meta({ id }))).toThrow("Invalid OpenAPI component schema name");
+    }
   });
 
   it("preserves native numeric bounds without inventing examples or defaults", () => {

@@ -16,7 +16,6 @@ import {
   zodJsonSchemas,
   type ZodJsonSchemasOptions,
   type ZodJsonSchemasResult,
-  type ZodReferenceRegistry,
 } from "@danielsharp/zod";
 import type { ZodType } from "zod";
 
@@ -38,7 +37,6 @@ export type OpenApiDocument = Omit<Document, "openapi"> & {
 
 export interface SwaggerOptions {
   readonly info: OpenApiDocument["info"];
-  readonly references?: ZodReferenceRegistry;
 }
 
 export interface SwaggerBuildResult {
@@ -53,7 +51,6 @@ type SwaggerWarningCode =
   | "unregistered-http-error"
   | "orphan-path-parameter"
   | "raw-file-body-content-type-missing"
-  | "reference-direction-conflict"
   | "request-body-semantics-undefined"
   | "response-body-not-allowed"
   | "schema-approximated"
@@ -89,7 +86,6 @@ export type SwaggerWarning =
     })
   | (SwaggerWarningBase<"unregistered-http-error"> & { readonly key: string })
   | (SwaggerWarningBase<"orphan-path-parameter"> & { readonly parameter: string })
-  | (SwaggerWarningBase<"reference-direction-conflict"> & { readonly referenceName: string })
   | SwaggerWarningBase<"request-body-semantics-undefined">
   | SwaggerWarningBase<"raw-file-body-content-type-missing">
   | (SwaggerWarningBase<"response-body-not-allowed"> & { readonly status: number })
@@ -263,10 +259,7 @@ export function swagger(router: RootRouter<any, any, any>, options: SwaggerOptio
     };
   });
 
-  const converted = zodJsonSchemas({
-    schemas: projections,
-    ...(options.references === undefined ? {} : { references: options.references }),
-  });
+  const converted = zodJsonSchemas({ schemas: projections });
   appendSchemaWarnings(converted, projectionContexts, warningCollector.add);
   const paths: Record<string, PathItemObject> = {};
 
@@ -497,9 +490,7 @@ function appendSchemaWarnings(
     if (context === undefined) continue;
     const referenceName = "referenceName" in warning ? warning.referenceName : undefined;
     const source =
-      referenceName !== undefined &&
-      (context.source === "body" || context.source === "response") &&
-      !converted.referenceDirectionConflicts.includes(referenceName)
+      referenceName !== undefined && (context.source === "body" || context.source === "response")
         ? "component"
         : context.source;
 
@@ -529,14 +520,6 @@ function appendSchemaWarnings(
             message: `Path parameter ${JSON.stringify(warning.property)} has no matching route placeholder.`,
           });
         }
-        break;
-      case "reference-direction-conflict":
-        addWarning({
-          code: "reference-direction-conflict",
-          operation: context.operation,
-          referenceName: warning.referenceName,
-          message: warning.message,
-        });
         break;
       case "bigint":
       case "bounded-date":
@@ -861,8 +844,6 @@ function warningSubject(warning: SwaggerWarning): string {
     case "unsupported-parameter-shape":
     case "wildcard-path-approximated":
       return warning.parameter;
-    case "reference-direction-conflict":
-      return warning.referenceName;
     case "security-scheme-overridden":
       return warning.scheme;
     case "response-body-not-allowed":

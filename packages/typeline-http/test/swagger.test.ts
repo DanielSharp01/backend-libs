@@ -3,7 +3,6 @@ import { z } from "zod";
 
 import { registerSchema, unregisterSchema, validate } from "@hyperjump/json-schema/openapi-3-1";
 import { tapInput } from "@danielsharp/typeline";
-import { zodReferences } from "@danielsharp/zod";
 
 import { httpError, swaggerErrors } from "../src/documented-error";
 import { NotFound } from "../src/http-error";
@@ -136,11 +135,10 @@ describe("Swagger", () => {
   });
 
   it("projects operation metadata, parameters, a request body, and responses", async () => {
-    const references = zodReferences();
     const body = z
       .object({ name: z.string(), note: z.string().optional() })
       .default({ name: "anonymous" })
-      .register(references.registry, { description: "Create-user input" });
+      .meta({ description: "Create-user input" });
     const response = z.object({ id: z.string(), createdAt: z.date() });
     const app = router();
 
@@ -151,7 +149,7 @@ describe("Swagger", () => {
         .pipe(
           validateHeaders(
             z.object({
-              "x-tenant": z.string().register(references.registry, { examples: ["acme"] }),
+              "x-tenant": z.string().meta({ examples: ["acme"] }),
               authorization: z.object({ scheme: z.string() }),
             }),
           ),
@@ -162,7 +160,7 @@ describe("Swagger", () => {
         .pipe(jsonResponse(response, 201)),
     );
 
-    const result = swagger(app, { info, references });
+    const result = swagger(app, { info });
     const operation = result.document.paths?.["/users/{id}"]?.post;
 
     expect(operation).toMatchObject({
@@ -599,39 +597,49 @@ describe("Swagger", () => {
     ]);
   });
 
-  it("preserves one-way references and inlines a reference used in both directions", async () => {
-    const references = zodReferences();
-    const Shared = references.asReference(z.object({ shared: z.string() }), "Shared");
-    const Input = references.asReference(z.object({ input: z.string() }), "Input");
-    const Output = references.asReference(z.object({ output: z.string() }), "Output");
+  it("documents named schemas as components, with their descriptions", async () => {
+    const Serving = z.object({ grams: z.number().default(100) }).meta({ id: "Serving" });
+    const Food = z
+      .object({ name: z.string().describe("As on the label"), serving: Serving })
+      .meta({ id: "Food", description: "Something to eat" });
+    const Problem = z.object({ reason: z.string() }).meta({ id: "Problem" });
     const app = router();
 
-    app.post("/references", (line) =>
+    app.post("/foods", (line) =>
       line
-        .pipe(validateBody(z.object({ input: Input, shared: Shared })))
-        .pipe(jsonResponse(z.object({ output: Output, shared: Shared })))
-        .pipe({ metadata: { openApi: true } }),
+        .pipe({
+          metadata: {
+            openApi: true,
+            responses: [{ status: 409, content: { contentType: "application/json", schema: Problem } }],
+          },
+        })
+        .pipe(validateBody(Food))
+        .pipe(({ body }) => body)
+        .pipe(jsonResponse(Food).send())
     );
 
-    const result = swagger(app, { info, references });
-    const operation = result.document.paths?.["/references"]?.post;
+    const { document, warnings } = swagger(app, { info });
+    const operation = document.paths?.["/foods"]?.post;
 
-    expect(result.document.components?.schemas).toHaveProperty("Input");
-    expect(result.document.components?.schemas).toHaveProperty("Output");
-    expect(result.document.components?.schemas).not.toHaveProperty("Shared");
     expect(operation).toHaveProperty(
-      "requestBody.content.application/json.schema.properties.input.$ref",
-      "#/components/schemas/Input",
+      "requestBody.content.application/json.schema.$ref",
+      "#/components/schemas/FoodRequest",
     );
-    expect(operation).not.toHaveProperty("requestBody.content.application/json.schema.properties.shared.$ref");
-    expect(operation).toHaveProperty(
-      "responses.200.content.application/json.schema.properties.output.$ref",
-      "#/components/schemas/Output",
-    );
-    expect(result.warnings).toEqual([
-      expect.objectContaining({ code: "reference-direction-conflict", referenceName: "Shared" }),
+    expect(operation).toHaveProperty("responses.200.content.application/json.schema.$ref", "#/components/schemas/Food");
+    expect(operation).toHaveProperty("responses.409.content.application/json.schema.$ref", "#/components/schemas/Problem");
+    expect(Object.keys(document.components?.schemas ?? {}).sort()).toEqual([
+      "Food",
+      "FoodRequest",
+      "Problem",
+      "Serving",
+      "ServingRequest",
     ]);
-    await expectOpenApiDocument(result.document);
+    expect(document.components?.schemas?.Food).toMatchObject({
+      description: "Something to eat",
+      properties: { name: { description: "As on the label" } },
+    });
+    expect(warnings).toEqual([]);
+    await expectOpenApiDocument(document);
   });
 });
 

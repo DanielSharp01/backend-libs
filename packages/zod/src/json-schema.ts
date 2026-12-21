@@ -2,7 +2,6 @@ import { z, type ZodType } from "zod";
 
 import { ZodSchemaConversionError } from "./errors";
 import { appendJsonSchemaDescription } from "./json-schema-description";
-import type { ZodReferenceRegistry } from "./references";
 
 type ZodJsonSchemaIo = "input" | "output";
 type ZodJsonSchemaReferenceMode = "inline" | "preserve";
@@ -18,7 +17,6 @@ interface ZodJsonSchemaProjection {
 
 export interface ZodJsonSchemasOptions {
   readonly schemas: Readonly<Record<string, ZodJsonSchemaProjection>>;
-  readonly references?: ZodReferenceRegistry;
 }
 
 interface ZodJsonSchemaWarningBase {
@@ -32,10 +30,6 @@ export type ZodJsonSchemaWarning =
       readonly cause?: unknown;
       readonly referenceName?: string;
     })
-  | (ZodJsonSchemaWarningBase & {
-      readonly reason: "reference-direction-conflict";
-      readonly referenceName: string;
-    })
   | (ZodJsonSchemaWarningBase & { readonly reason: "unsupported-schema-group" })
   | (ZodJsonSchemaWarningBase & {
       readonly reason: "unsupported-schema-property";
@@ -46,7 +40,6 @@ export interface ZodJsonSchemasResult {
   readonly schemas: Partial<Record<string, ZodJsonSchema>>;
   readonly components: Record<string, ZodJsonSchema>;
   readonly requiredSchemas: ReadonlySet<string>;
-  readonly referenceDirectionConflicts: readonly string[];
   readonly warnings: readonly ZodJsonSchemaWarning[];
 }
 
@@ -87,6 +80,7 @@ type WithoutSchema<T> = T extends unknown ? Omit<T, "schema"> : never;
 type ConversionIssue = WithoutSchema<ZodJsonSchemaWarning>;
 
 const componentReferencePrefix = "#/$defs/";
+const componentNamePattern = /^[A-Za-z0-9._-]+$/;
 const unrepresentableMessages: Readonly<Record<string, string>> = {
   symbol: "Symbols cannot be represented in JSON Schema",
   undefined: "Undefined cannot be represented in JSON Schema",
@@ -112,26 +106,29 @@ const emptySchemaTypes = new Set([
   "lazy",
 ]);
 
+/**
+ * Converts schemas to JSON Schema, with their `.meta()` and `.describe()` metadata. A schema named with
+ * `.meta({ id })` becomes a component wherever it's reached, unless its projection asks for inline.
+ *
+ * A named schema that reads differently from what's sent (a default, transform or date anywhere inside)
+ * gets a second component for its input side, `<id>Request`. That depends on the schema alone, so using
+ * it in one more place never renames a component.
+ */
 export function zodJsonSchemas(options: ZodJsonSchemasOptions): ZodJsonSchemasResult {
   const prepared = prepareProjections(Object.entries(options.schemas));
   const entries = prepared.entries;
-  const referenceState = options.references;
   const preservedInput = selectEntries(entries, "input", "preserve");
   const preservedOutput = selectEntries(entries, "output", "preserve");
-  const inlineInput = selectEntries(entries, "input", "inline");
-  const inlineOutput = selectEntries(entries, "output", "inline");
 
-  const inputReferences = collectReachableReferences(preservedInput, "input", referenceState);
-  const outputReferences = collectReachableReferences(preservedOutput, "output", referenceState);
-  const referenceDirectionConflicts = referenceState
-    ? [...referenceState.names.keys()].filter((name) => inputReferences.has(name) && outputReferences.has(name))
-    : [];
-  const inlinedReferences = new Set(referenceDirectionConflicts);
-  const allReferences = new Set(referenceState?.names.keys() ?? []);
-  const input = convertBatch(preservedInput, "input", referenceState, inlinedReferences);
-  const output = convertBatch(preservedOutput, "output", referenceState, inlinedReferences);
-  const inlineInputs = convertBatch(inlineInput, "input", referenceState, allReferences);
-  const inlineOutputs = convertBatch(inlineOutput, "output", referenceState, allReferences);
+  const named = new Map<string, ZodType<any, any>>();
+  collectNamedSchemas(preservedInput, "input", named);
+  collectNamedSchemas(preservedOutput, "output", named);
+  const requestNames = requestComponentNames(named);
+
+  const input = convertBatch(preservedInput, "input", { named, renamed: requestNames });
+  const output = convertBatch(preservedOutput, "output", { named, renamed: new Map() });
+  const inlineInputs = convertBatch(selectEntries(entries, "input", "inline"), "input");
+  const inlineOutputs = convertBatch(selectEntries(entries, "output", "inline"), "output");
   const convertedMembers = { ...input.schemas, ...output.schemas, ...inlineInputs.schemas, ...inlineOutputs.schemas };
   const requiredMembers = new Set([
     ...input.requiredSchemas,
@@ -139,27 +136,15 @@ export function zodJsonSchemas(options: ZodJsonSchemasOptions): ZodJsonSchemasRe
     ...inlineInputs.requiredSchemas,
     ...inlineOutputs.requiredSchemas,
   ]);
-  const conflictWarnings = collectReferenceConflictWarnings(
-    [...preservedInput, ...preservedOutput],
-    inlinedReferences,
-    referenceState,
-  );
   const mapped = mapProjectionGroups(prepared.groups, convertedMembers);
 
   return {
     schemas: mapped.schemas,
     components: { ...input.components, ...output.components },
     requiredSchemas: requiredProjectionGroups(prepared.groups, requiredMembers, mapped.schemas),
-    referenceDirectionConflicts,
     warnings: [
       ...remapWarnings(
-        [
-          ...input.warnings,
-          ...output.warnings,
-          ...inlineInputs.warnings,
-          ...inlineOutputs.warnings,
-          ...conflictWarnings,
-        ],
+        [...input.warnings, ...output.warnings, ...inlineInputs.warnings, ...inlineOutputs.warnings],
         prepared.originalKeys,
       ),
       ...mapped.warnings,
@@ -415,37 +400,35 @@ function selectEntries(
   );
 }
 
+interface ComponentNames {
+  readonly named: ReadonlyMap<string, ZodType<any, any>>;
+  /** Component names that differ from the schema's own id. */
+  readonly renamed: ReadonlyMap<string, string>;
+}
+
+/** Without `components`, everything is written in place, named schemas included. */
 function convertBatch(
   entries: readonly ProjectionEntry[],
   io: ZodJsonSchemaIo,
-  referenceState?: ZodReferenceRegistry,
-  inlinedReferences: ReadonlySet<string> = new Set(),
+  components?: ComponentNames,
 ): ConvertedBatch {
   if (entries.length === 0) return { schemas: {}, components: {}, requiredSchemas: new Set(), warnings: [] };
 
   const issues = new WeakMap<ZodType<any, any>, ConversionIssue[]>();
   const shape = Object.fromEntries(entries.map(([key, projection]) => [key, projection.schema]));
-  const converted = z.toJSONSchema(z.object(shape), {
-    io,
-    metadata: referenceState
-      ? metadataRegistryForBatch(referenceState, inlinedReferences)
-      : z.registry<Record<string, unknown>>(),
-    target: "draft-2020-12",
-    unrepresentable: "any",
-    cycles: "ref",
-    reused: "inline",
-    override: createJsonSchemaOverride(io, (schema, issue) => {
-      const source = schema as ZodType<any, any>;
-      const referenceName = referenceState?.schemas.get(source);
+  const converted = convertSchema(z.object(shape), io, {
+    withIds: components !== undefined,
+    reportIssue(source, issue) {
+      const referenceName = schemaId(source);
       const reported = referenceName === undefined ? issue : { ...issue, referenceName };
       const schemaIssues = issues.get(source);
       if (schemaIssues === undefined) issues.set(source, [reported]);
       else schemaIssues.push(reported);
-    }),
-  }) as ZodJsonSchema;
+    },
+  });
   const properties = asSchemaRecord(converted.properties);
   const definitions = asSchemaRecord(converted.$defs);
-  const components: Record<string, ZodJsonSchema> = {};
+  const convertedComponents: Record<string, ZodJsonSchema> = {};
   const componentNames = new Set<string>();
   const required = new Set(
     Array.isArray(converted.required) ? converted.required.filter((key): key is string => typeof key === "string") : [],
@@ -453,11 +436,10 @@ function convertBatch(
   const requiredSchemas = new Set<string>();
   const warnings: ZodJsonSchemaWarning[] = [];
 
-  if (referenceState !== undefined) {
-    for (const name of referenceState.names.keys()) {
-      if (inlinedReferences.has(name) || !Object.hasOwn(definitions, name)) continue;
-      componentNames.add(name);
-    }
+  const named = components?.named ?? new Map<string, ZodType<any, any>>();
+  const renamed = components?.renamed ?? new Map<string, string>();
+  for (const name of named.keys()) {
+    if (Object.hasOwn(definitions, name)) componentNames.add(name);
   }
 
   const schemas: Record<string, ZodJsonSchema> = {};
@@ -469,46 +451,19 @@ function convertBatch(
     const schemaIssues = collectConversionIssues(projection.schema, schema, io, definitions, componentNames, issues);
     warnings.push(...schemaIssues.map((issue) => ({ schema: key, ...issue })));
     if (schemaIssues.some((issue) => issue.reason === "unrepresentable")) continue;
-    schemas[key] = embedJsonSchema(schema, false);
+    schemas[key] = embedJsonSchema(schema, renamed);
     if (required.has(key)) requiredSchemas.add(key);
   }
 
   for (const name of componentNames) {
     const definition = definitions[name]!;
-    const source = referenceState?.names.get(name);
-    const componentIssues = collectConversionIssues(source, definition, io, definitions, componentNames, issues);
+    const componentIssues = collectConversionIssues(named.get(name), definition, io, definitions, componentNames, issues);
     if (componentIssues.some((issue) => issue.reason === "unrepresentable")) continue;
-    components[name] = embedJsonSchema(definition, true);
+    const { id: _, ...component } = embedJsonSchema(definition, renamed);
+    convertedComponents[renamed.get(name) ?? name] = component;
   }
 
-  return { schemas, components, requiredSchemas, warnings };
-}
-
-function collectReferenceConflictWarnings(
-  entries: readonly ProjectionEntry[],
-  conflicts: ReadonlySet<string>,
-  references: ZodReferenceRegistry | undefined,
-): ZodJsonSchemaWarning[] {
-  if (references === undefined || conflicts.size === 0) return [];
-  const warnings: ZodJsonSchemaWarning[] = [];
-
-  for (const [key, projection] of entries) {
-    const reached = new Set<string>();
-    visitZodSchema(projection.schema, projection.io, (schema) => {
-      const name = references.schemas.get(schema);
-      if (name !== undefined && conflicts.has(name)) reached.add(name);
-    });
-    for (const referenceName of reached) {
-      warnings.push({
-        schema: key,
-        reason: "reference-direction-conflict",
-        referenceName,
-        message: `Reference ${JSON.stringify(referenceName)} is used for both input and output and was inlined.`,
-      });
-    }
-  }
-
-  return warnings;
+  return { schemas, components: convertedComponents, requiredSchemas, warnings };
 }
 
 function collectConversionIssues(
@@ -566,20 +521,37 @@ function conversionIssueKey(issue: ConversionIssue): string {
   return `${issue.reason}\0${"referenceName" in issue ? (issue.referenceName ?? "") : ""}\0${issue.message}`;
 }
 
-function metadataRegistryForBatch(
-  references: ZodReferenceRegistry,
-  inlinedReferences: ReadonlySet<string>,
-): z.core.$ZodRegistry<Record<string, unknown>> {
-  if (inlinedReferences.size === 0) return references.registry;
-  return {
-    get(schema: z.core.$ZodType) {
-      const metadata = references.registry.get(schema);
-      const name = references.schemas.get(schema as ZodType<any, any>);
-      if (metadata === undefined || name === undefined || !inlinedReferences.has(name)) return metadata;
-      const { id: _, ...withoutId } = metadata;
-      return withoutId;
-    },
-  } as z.core.$ZodRegistry<Record<string, unknown>>;
+function convertSchema(
+  schema: ZodType<any, any>,
+  io: ZodJsonSchemaIo,
+  {
+    withIds,
+    reportIssue = () => {},
+  }: { withIds: boolean; reportIssue?: (schema: ZodType<any, any>, issue: ConversionIssue) => void },
+): ZodJsonSchema {
+  return z.toJSONSchema(schema, {
+    io,
+    metadata: withIds ? z.globalRegistry : metadataWithoutIds,
+    target: "draft-2020-12",
+    unrepresentable: "any",
+    cycles: "ref",
+    reused: "inline",
+    override: createJsonSchemaOverride(io, reportIssue),
+  }) as ZodJsonSchema;
+}
+
+/** Keeps descriptions and examples while Zod writes named schemas in place; an empty registry would drop both. */
+const metadataWithoutIds = {
+  get(schema: z.core.$ZodType) {
+    const metadata = z.globalRegistry.get(schema);
+    if (metadata === undefined) return undefined;
+    const { id: _, ...withoutId } = metadata;
+    return withoutId;
+  },
+} as typeof z.globalRegistry;
+
+function schemaId(schema: ZodType<any, any>): string | undefined {
+  return z.globalRegistry.get(schema)?.id;
 }
 
 function createJsonSchemaOverride(
@@ -588,6 +560,12 @@ function createJsonSchemaOverride(
 ) {
   return ({ zodSchema, jsonSchema }: { zodSchema: z.core.$ZodTypes; jsonSchema: ZodJsonSchema }) => {
     const source = zodSchema as unknown as ZodType<any, any>;
+    // Zod closes a plain object's output, but parsing strips unknown keys rather than refusing them, and a
+    // client that took this literally would break on the next field added. Strict objects stay closed.
+    if (zodSchema instanceof z.ZodObject && zodSchema.def.catchall === undefined) {
+      delete jsonSchema.additionalProperties;
+    }
+
     if (zodSchema instanceof z.ZodDate) {
       if (io === "input") {
         jsonSchema.anyOf = [
@@ -710,24 +688,23 @@ function replaceSchema(target: ZodJsonSchema, replacement: ZodJsonSchema): void 
   Object.assign(target, replacement);
 }
 
-function embedJsonSchema(schema: ZodJsonSchema, component: boolean): ZodJsonSchema {
-  const cleaned = rewriteReferences(schema) as ZodJsonSchema;
-  if (component) delete cleaned.id;
-  return cleaned;
-}
+function embedJsonSchema(schema: ZodJsonSchema, renamed: ReadonlyMap<string, string>): ZodJsonSchema {
+  function rewrite(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(rewrite);
+    if (!isSchemaRecord(value)) return value;
 
-function rewriteReferences(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(rewriteReferences);
-  if (!isSchemaRecord(value)) return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => {
+        if (key === "$ref" && typeof item === "string" && item.startsWith(componentReferencePrefix)) {
+          const name = item.slice(componentReferencePrefix.length);
+          return [key, `#/components/schemas/${renamed.get(name) ?? name}`];
+        }
+        return [key, rewrite(item)];
+      }),
+    );
+  }
 
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => {
-      if (key === "$ref" && typeof item === "string" && item.startsWith(componentReferencePrefix)) {
-        return [key, `#/components/schemas/${item.slice(componentReferencePrefix.length)}`];
-      }
-      return [key, rewriteReferences(item)];
-    }),
-  );
+  return rewrite(schema) as ZodJsonSchema;
 }
 
 function asSchemaRecord(value: unknown): Record<string, ZodJsonSchema> {
@@ -786,18 +763,44 @@ function visitZodSchema(
   walk(root);
 }
 
-function collectReachableReferences(
+function collectNamedSchemas(
   entries: readonly ProjectionEntry[],
   io: ZodJsonSchemaIo,
-  state: ZodReferenceRegistry | undefined,
-): Set<string> {
-  const names = new Set<string>();
-  if (state === undefined) return names;
+  named: Map<string, ZodType<any, any>>,
+): void {
   for (const [, projection] of entries) {
     visitZodSchema(projection.schema, io, (schema) => {
-      const name = state.schemas.get(schema);
-      if (name !== undefined) names.add(name);
+      const name = schemaId(schema);
+      if (name === undefined) return;
+      if (!componentNamePattern.test(name)) {
+        throw new TypeError(`Invalid OpenAPI component schema name: ${JSON.stringify(name)}.`);
+      }
+      const known = named.get(name);
+      if (known !== undefined && known !== schema) {
+        throw new TypeError(`Two different schemas share the OpenAPI component name ${JSON.stringify(name)}.`);
+      }
+      named.set(name, schema);
     });
   }
-  return names;
+}
+
+function requestComponentNames(named: ReadonlyMap<string, ZodType<any, any>>): Map<string, string> {
+  const renamed = new Map<string, string>();
+  for (const [name, schema] of named) {
+    if (!sidesDiffer(schema)) continue;
+    const requestName = `${name}Request`;
+    if (named.has(requestName)) {
+      throw new TypeError(
+        `Schema ${JSON.stringify(name)} needs the OpenAPI component name ${JSON.stringify(requestName)} for its input side, but another schema has it.`,
+      );
+    }
+    renamed.set(name, requestName);
+  }
+  return renamed;
+}
+
+/** Converted without ids, named schemas are written in place, so a difference at any depth shows. */
+function sidesDiffer(schema: ZodType<any, any>): boolean {
+  const converted = (io: ZodJsonSchemaIo) => JSON.stringify(convertSchema(schema, io, { withIds: false }));
+  return converted("input") !== converted("output");
 }

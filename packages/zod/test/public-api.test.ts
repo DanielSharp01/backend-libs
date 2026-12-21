@@ -12,7 +12,6 @@ describe("public API", () => {
       "zodJsonString",
       "zodJsonify",
       "zodMapEachKey",
-      "zodReferences",
       "zodStringify",
     ]);
   });
